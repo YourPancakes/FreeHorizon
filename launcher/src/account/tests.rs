@@ -608,18 +608,21 @@ fn a_renewed_sign_in_the_keychain_refuses_still_plays_and_says_so() {
 }
 
 #[test]
-fn a_no_from_the_services_starts_offline_without_a_session() {
+fn a_no_from_the_services_blocks_at_once() {
     let (_, ep) = mock(|m| m.owns_game = false);
     let store = MemoryStore::default();
     let mut accounts = signed_in(&store, &secrets("mc-token", true));
     assert!(accounts.has_owner(&store));
-    let pass = launch(&ep, Some("test-client"), &store, &mut accounts).unwrap();
-    assert!(pass.session.is_none());
-    assert!(pass.offline.unwrap().contains("doesn't own Minecraft"));
-    // The ownership answer is retained, but FreeHorizon still allows play.
-    assert!(!kept(&store).owns && accounts.has_owner(&store));
-    let pass = launch(&offline(), Some("test-client"), &store, &mut accounts).unwrap();
-    assert!(pass.session.is_none());
+    assert_eq!(
+        launch(&ep, Some("test-client"), &store, &mut accounts).unwrap_err(),
+        NoOwner::default()
+    );
+    // The answer is kept beside the tokens: offline now, it still says no.
+    assert!(!kept(&store).owns && !accounts.has_owner(&store));
+    assert_eq!(
+        launch(&offline(), Some("test-client"), &store, &mut accounts).unwrap_err(),
+        NoOwner::default()
+    );
     assert_eq!(
         NoOwner::default().to_string(),
         "Sign in with a Microsoft account that owns Minecraft: Java Edition to play."
@@ -646,10 +649,9 @@ fn no_network_never_blocks_a_past_owner() {
     let mut accounts = signed_in(&store, &stale);
     assert!(launch(&offline(), Some("test-client"), &store, &mut accounts).is_ok());
     assert!(launch(&offline(), None, &store, &mut accounts).is_ok());
-    // An account that never passed the ownership check can play offline, without a session.
+    // An account that never passed doesn't pass offline.
     let mut accounts = signed_in(&store, &secrets("mc-token", false));
-    let pass = launch(&offline(), Some("test-client"), &store, &mut accounts).unwrap();
-    assert!(pass.session.is_none());
+    assert!(launch(&offline(), Some("test-client"), &store, &mut accounts).is_err());
 }
 
 #[test]
@@ -684,25 +686,24 @@ fn any_owner_opens_the_gate_and_the_one_who_plays_brings_the_session() {
     let pass = launch(&ep, Some("test-client"), &store, &mut accounts).unwrap();
     assert!(pass.session.is_none() && pass.offline.is_none());
     assert_eq!(m.lock().unwrap().log.len(), 2);
-    // FreeHorizon permits launching even with no Microsoft account at all.
-    let pass = launch(&ep, Some("test-client"), &store, &mut Accounts::default()).unwrap();
-    assert!(pass.session.is_none());
+    // No account at all.
+    assert!(launch(&ep, Some("test-client"), &store, &mut Accounts::default()).is_err());
 }
 
 #[test]
-fn the_game_runs_offline_without_an_owner_and_uses_online_session_when_available() {
+fn the_game_plays_only_as_an_account_that_owns_it() {
     let store = MemoryStore::default();
     let (_, ep) = mock(|_| {});
-    // No account: offline play is still available.
-    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut Accounts::default()).unwrap();
-    assert!(pass.session.is_none());
+    // No account: no game.
+    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut Accounts::default());
+    assert_eq!(refused.unwrap_err(), NoOwner::default());
     // An owner, none selected: it plays, with its session.
     let mut accounts = signed_in(&store, &secrets("mc-token", true));
     accounts.selected = None;
     let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
     assert_eq!(pass.session.unwrap().0.name, "Notch");
     assert_eq!(accounts.selected.as_deref(), Some(UUID));
-    // Another account without sign-in falls back to offline play.
+    // Another account plays: Notch owning the game doesn't let it play under a name of its own.
     accounts.accounts.push(Account {
         uuid: "other".into(),
         name: "Alex".into(),
@@ -710,17 +711,15 @@ fn the_game_runs_offline_without_an_owner_and_uses_online_session_when_available
         cape: None,
     });
     accounts.play_as("other").unwrap();
-    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
-    assert!(pass.session.is_none());
-    assert!(pass
-        .offline
-        .unwrap()
+    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap_err();
+    assert!(refused
+        .to_string()
         .starts_with("Alex is no longer signed in"));
-    // The ownership service's refusal does not prevent offline play.
+    // The services say the account that plays doesn't own the game.
     let (_, ep) = mock(|m| m.owns_game = false);
     let mut accounts = signed_in(&store, &secrets("mc-token", true));
-    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
-    assert!(pass.session.is_none());
+    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts);
+    assert_eq!(refused.unwrap_err(), NoOwner::default());
 }
 
 #[test]
@@ -1058,8 +1057,7 @@ fn has_owner_asks_the_selected_account_first() {
         .unwrap();
     let reading = Reading(&store, Mutex::default());
     assert!(accounts.has_owner(&reading));
-    // The offline gate has no need to query the keyring.
-    assert!(reading.1.lock().unwrap().is_empty());
+    assert_eq!(*reading.1.lock().unwrap(), vec![UUID]);
 }
 
 #[test]
@@ -1895,17 +1893,20 @@ fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
             ));
         });
     }
-    let pass = played
+    let refused = played
         .recv_timeout(Duration::from_secs(10))
         .expect("Play waited on the keyring forever")
-        .unwrap();
+        .unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(5));
     let status = checking.join().unwrap();
     assert_eq!(status.state, session::State::Retry);
     // Not "sign in with an account that owns Minecraft": the player is signed in.
     let said = format!("Can't read Notch's sign-in: {KEYCHAIN_AWAY}");
-    assert!(pass.session.is_none());
-    assert_eq!(pass.offline.as_deref(), Some(said.as_str()));
+    assert_eq!(refused.keyring.as_deref(), Some(said.as_str()));
+    assert_eq!(
+        (refused.to_string(), refused.in_window()),
+        (said.clone(), said)
+    );
     // The next start asks the keyring again, and says it didn't answer.
     let restarted = Layered::new(
         Box::new(Bounded::new(
@@ -1918,10 +1919,9 @@ fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
         FileStore::new(path.clone()),
     );
     let mut accounts = signed_in(&MemoryStore::default(), &secrets("mc-token", true));
-    let pass = launch(&offline(), Some("test-client"), &restarted, &mut accounts).unwrap();
-    assert!(pass.session.is_none());
+    let refused = launch(&offline(), Some("test-client"), &restarted, &mut accounts).unwrap_err();
     assert_eq!(
-        pass.offline,
+        refused.keyring,
         Some(format!(
             "Can't read Notch's sign-in: {}",
             keyring_no_answer(SILENT_WAIT)
@@ -2110,6 +2110,73 @@ fn a_connection_failure_is_retryable_and_keeps_the_saved_sign_in() {
     assert_eq!(status.state, session::State::Retry);
     assert_eq!(store.get(UUID).unwrap(), before);
     assert!(!kept(&store).sign_in_required);
+}
+
+struct Fixed(Vec<SocketAddr>);
+
+impl ureq::Resolver for Fixed {
+    fn resolve(&self, _: &str) -> std::io::Result<Vec<SocketAddr>> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn addresses_alternate_families_starting_with_the_first() {
+    let v6 = |n: u16| SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], n));
+    let v4 = |n: u16| SocketAddr::from(([127, 0, 0, 1], n));
+    assert_eq!(
+        interleave(vec![v6(1), v6(2), v6(3), v4(4), v4(5)]),
+        vec![v6(1), v4(4), v6(2), v4(5), v6(3)]
+    );
+    assert_eq!(interleave(vec![v4(1), v6(2)]), vec![v4(1), v6(2)]);
+    assert_eq!(
+        interleave(vec![v4(1), v4(2), v4(3), v6(4), v6(5)]),
+        vec![v4(1), v6(4), v4(2), v6(5), v4(3)]
+    );
+    assert_eq!(interleave(vec![v4(1), v4(2)]), vec![v4(1), v4(2)]);
+    assert_eq!(interleave(vec![v6(1), v6(2)]), vec![v6(1), v6(2)]);
+    assert!(interleave(Vec::new()).is_empty());
+}
+
+#[test]
+fn a_dead_ipv6_address_falls_back_to_ipv4() {
+    // Loopback only: a closed IPv6 port stands for the broken route, a local listener for the host's
+    // IPv4 address. Both IPv6 answers come first, as a resolver lists them.
+    let dead = |p: u16| SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], p));
+    let closed = TcpListener::bind("[::1]:0")
+        .map(|l| l.local_addr().unwrap().port())
+        .unwrap_or(9);
+    let live = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = live.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = live.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(conn.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        conn.write_all(
+            b"HTTP/1.1 200 OK
+Content-Length: 2
+Connection: close
+
+ok",
+        )
+        .unwrap();
+    });
+    let addrs = vec![
+        dead(closed),
+        dead(closed),
+        SocketAddr::from(([127, 0, 0, 1], port)),
+    ];
+    let agent = builder().resolver(Interleaved(Fixed(addrs))).build();
+    let body = agent
+        .get("http://horizon.test/")
+        .call()
+        .unwrap()
+        .into_string()
+        .unwrap();
+    assert_eq!(body, "ok");
+    server.join().unwrap();
 }
 
 #[test]
@@ -2372,11 +2439,9 @@ fn a_launch_as_another_account_leaves_the_selected_one() {
     });
     // This launch plays as Alex: it is Alex who is told to sign in again (Notch owning the game
     // doesn't let Alex play), and Notch is still the one `account select` picked.
-    let pass = launch_as(&offline(), Some("test-client"), &store, &mut accounts, alex).unwrap();
-    assert!(pass.session.is_none());
-    assert!(pass
-        .offline
-        .unwrap()
+    let refused = launch_as(&offline(), Some("test-client"), &store, &mut accounts, alex);
+    assert!(refused
+        .unwrap_err()
         .starts_with("Alex is no longer signed in"));
     assert_eq!(accounts.selected.as_deref(), Some(UUID));
     // Notch plays with the last answer while the services can't be reached.
@@ -2474,4 +2539,47 @@ fn joining_a_service_id_tells_mojangs_session_server() {
         "svc-42",
     );
     assert!(refused.unwrap_err().contains("Sign in again"));
+}
+
+/// A launch loads the accounts, asks the services for a while, then saves: a sign-in or sign-out
+/// made meanwhile stays, and only the names and skins it renewed are written.
+#[test]
+fn a_launch_saving_late_keeps_sign_ins_and_outs_made_meanwhile() {
+    let store = MemoryStore::default();
+    let dir = std::env::temp_dir().join(format!("horizon-launcher-late-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = dir.join("accounts.json");
+    let other = |uuid: &str, name: &str| Account {
+        uuid: uuid.into(),
+        name: name.into(),
+        skin: None,
+        cape: None,
+    };
+    let mut before = signed_in(&store, &secrets("mc-token", true));
+    before.accounts.push(other("gone", "Leaving"));
+    before.save_to(&file).unwrap();
+    // The launch's copy, with Notch's new skin.
+    let mut renewed = Accounts::load_from(&file);
+    renewed.accounts[0].skin = Some(("https://textures.example/notch".into(), "classic".into()));
+    // Meanwhile: one account signs out, another signs in.
+    let mut now = Accounts::load_from(&file);
+    now.accounts.retain(|a| a.uuid != "gone");
+    now.accounts.push(other("new", "Arriving"));
+    now.save_to(&file).unwrap();
+    renewed.save_renewed_to(&store, &file).unwrap();
+    let saved = Accounts::load_from(&file);
+    let uuids: Vec<&str> = saved.accounts.iter().map(|a| a.uuid.as_str()).collect();
+    assert_eq!(uuids, [UUID, "new"]);
+    assert!(
+        saved.find(UUID).unwrap().skin.is_some(),
+        "the renewed skin is kept"
+    );
+    assert_eq!(saved.selected.as_deref(), Some(UUID));
+    // Written whole through a new file: nothing else is left beside it.
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [std::ffi::OsString::from("accounts.json")]);
+    let _ = std::fs::remove_dir_all(&dir);
 }

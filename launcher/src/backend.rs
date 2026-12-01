@@ -672,16 +672,30 @@ pub fn compare_launcher_versions(a: &str, b: &str) -> std::cmp::Ordering {
 /// Every published release of the repository, both kinds, as GitHub's JSON (kept on disk with its
 /// ETag, and read through Kira's mirror past GitHub's rate limit: [`crate::github`]).
 fn release_list() -> Result<serde_json::Value, String> {
-    Ok(crate::github::json_optional(&release_list_url())?.unwrap_or_else(|| serde_json::json!([])))
+    release_list_in(REPO, LAUNCHER_REPO)
 }
 
-fn release_list_url() -> String {
-    format!("https://api.github.com/repos/{REPO}/releases?per_page=100")
+/// The first repository's list, else the second's: the public upstream while it answers, then the
+/// fork that keeps the same builds once upstream's repository is gone (it answers 404).
+fn release_list_in(repo: &str, fallback: &str) -> Result<serde_json::Value, String> {
+    if let Some(list) = crate::github::json_optional(&releases_url(repo))? {
+        return Ok(list);
+    }
+    Ok(crate::github::json_optional(&releases_url(fallback))?
+        .unwrap_or_else(|| serde_json::json!([])))
+}
+
+/// Where one repository's releases are listed.
+fn releases_url(repo: &str) -> String {
+    format!("https://api.github.com/repos/{repo}/releases?per_page=100")
 }
 
 /// The game's builds as GitHub (or its mirror) lists them now, never from a copy kept on disk.
 pub fn releases_from_network() -> Result<Vec<Release>, String> {
-    let list = crate::github::json_from_network(&release_list_url())?;
+    let list = match crate::github::json_from_network(&releases_url(REPO))? {
+        Some(list) => Some(list),
+        None => crate::github::json_from_network(&releases_url(LAUNCHER_REPO))?,
+    };
     Ok(game_releases(
         &list.unwrap_or_else(|| serde_json::json!([])),
     ))
@@ -699,19 +713,17 @@ pub(crate) fn parse_releases(
         if r["draft"].as_bool().unwrap_or(false) || !keep(tag) {
             continue;
         }
-        let launcher_fallback = asset.is_some() && asset == launcher_asset();
         let found = r["assets"].as_array().into_iter().flatten().find_map(|a| {
             let name = a["name"].as_str()?;
-            let matches = Some(name) == asset
-                || (launcher_fallback
-                    && ((cfg!(windows)
-                        && (name == "horizon-launcher.exe" || name == LAUNCHER_BINARY))
-                        || (cfg!(target_os = "linux") && name == "horizon-launcher")
-                        || (cfg!(target_os = "macos") && name == "horizon-launcher")));
-            matches.then(|| {
-                let repo = if launcher_fallback { LAUNCHER_REPO } else { REPO };
-                Some((crate::signed::asset_url_in_repo(repo, tag, name), a["size"].as_u64()?))
-            })?
+            (Some(name) == asset)
+                .then(|| {
+                    // The list's own URL: an archive belongs to the repository that listed it.
+                    let url = a["browser_download_url"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| crate::signed::asset_url(tag, name));
+                    Some((url, a["size"].as_u64()?))
+                })?
         });
         out.push(Release {
             tag: tag.into(),
@@ -1143,7 +1155,9 @@ fn installed_in(versions: &Path) -> Vec<String> {
     {
         // Two Nightlies of one day before a release list was read: when they came out is in the
         // copy of the list kept on disk.
-        if let Some(list) = crate::github::kept(&release_list_url()) {
+        let kept = crate::github::kept(&releases_url(REPO))
+            .or_else(|| crate::github::kept(&releases_url(LAUNCHER_REPO)));
+        if let Some(list) = kept {
             crate::nightly::note_published(&game_releases(&list));
         }
         newest_first(&mut tags, crate::nightly::published_at);
@@ -4679,9 +4693,6 @@ pub struct Settings {
     /// one now (the owner gate's screen).
     #[serde(default)]
     pub owner_notice_seen: bool,
-    /// Has the player seen the free evaluation notice modal once.
-    #[serde(default)]
-    pub evaluation_notice_seen: bool,
     /// Seconds a partner banner (the sidebar's card or the Servers page's banner) has been on
     /// screen, over every start, up to `partner::SEEN_BEFORE_HIDE`: only then can the player hide it.
     #[serde(default)]

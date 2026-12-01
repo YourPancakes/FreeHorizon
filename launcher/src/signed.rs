@@ -31,18 +31,21 @@ pub(crate) fn asset_url_in_repo(repo: &str, tag: &str, name: &str) -> String {
 }
 
 /// The SHA-256 of `asset` in release `tag`, fetching SHA256SUMS and SHA256SUMS.sig.
-/// A legacy release uses its pinned digest; a release without either file returns an empty
-/// digest (FreeHorizon's explicit unsigned-download mode).
+/// The public upstream is asked first; the fork answers once that repository is gone, the same
+/// way the release list falls back. Fork releases may publish no signature at all.
 pub fn digest(
     tag: &str,
     asset: &str,
     keys: &[PublicKey],
     fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<String, String> {
-    digest_in_repo(REPO, tag, asset, keys, fetch)
+    match digest_in_repo(REPO, tag, asset, keys, &fetch) {
+        Ok(hex) => Ok(hex),
+        Err(first) => digest_in_repo(LAUNCHER_REPO, tag, asset, keys, &fetch).map_err(|_| first),
+    }
 }
 
-/// Resolve release checksums from the same repository that serves the archive.
+/// Resolve release checksums from one repository: the legacy pin, then SHA256SUMS (+ .sig).
 pub fn digest_in_repo(
     repo: &str,
     tag: &str,
@@ -64,25 +67,22 @@ pub fn digest_in_repo(
         keys,
     ) {
         Ok(hash) => Ok(hash),
-        Err(e) if repo == LAUNCHER_REPO && Channel::of(tag).is_none() => {
-            // If the user's release has no signatures/keys, allow checking directly from SUMS if present
-            if let Some(sums_bytes) = sums.as_deref() {
-                if let Ok(text) = std::str::from_utf8(sums_bytes) {
-                    if let Ok(parsed) = horizon_release_sign::parse_sums(text) {
-                        if let Some((_, hex)) = parsed.into_iter().find(|(n, _)| n == asset) {
-                            return Ok(hex);
-                        }
-                    }
-                }
-            }
-            // If neither signature nor sums is present, use empty string to indicate unconstrained/auto-hash
-            if sums.is_none() && signature.is_none() {
-                return Ok(String::new());
-            }
-            Err(e)
+        Err(_) if repo == LAUNCHER_REPO && sums.is_none() && signature.is_none() => {
+            Ok(String::new())
         }
+        Err(e) if repo == LAUNCHER_REPO => fork_digest(sums.as_deref(), asset).ok_or(e),
         Err(e) => Err(e),
     }
+}
+
+/// What a fork release lists in its own, unsigned SHA256SUMS: the hash it gives that archive.
+fn fork_digest(sums: Option<&[u8]>, asset: &str) -> Option<String> {
+    let text = std::str::from_utf8(sums?).ok()?;
+    horizon_release_sign::parse_sums(text)
+        .ok()?
+        .into_iter()
+        .find(|(name, _)| name.as_str() == asset)
+        .map(|(_, hex)| hex)
 }
 
 /// The version the title of the build published under `tag` names, on `tag`'s channel only
@@ -108,18 +108,46 @@ pub fn build_digest(
     keys: &[PublicKey],
     fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<String, String> {
+    match build_digest_in_repo(REPO, tag, version, asset, keys, &fetch) {
+        Ok(hex) => Ok(hex),
+        Err(first) => {
+            match build_digest_in_repo(LAUNCHER_REPO, tag, version, asset, keys, &fetch) {
+                Ok(hex) => Ok(hex),
+                Err(_) => Err(first),
+            }
+        }
+    }
+}
+
+/// [`build_digest`] from one repository. The fork's own Nightly may be published without the
+/// v2 signature; its SHA256SUMS is then the digest, or empty when it lists no checksums.
+pub fn build_digest_in_repo(
+    repo: &str,
+    tag: &str,
+    version: &str,
+    asset: &str,
+    keys: &[PublicKey],
+    fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+) -> Result<String, String> {
     let channel = Channel::of(tag).ok_or_else(|| format!("{tag} is not a Horizon release."))?;
-    let sums = fetch(&asset_url(tag, SUMS))?;
-    let signature = fetch(&asset_url(tag, SIGNATURE_V2))?
+    let sums = fetch(&asset_url_in_repo(repo, tag, SUMS))?;
+    let signature = fetch(&asset_url_in_repo(repo, tag, SIGNATURE_V2))?
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-    horizon_release_sign::build_digest(
+    match horizon_release_sign::build_digest(
         channel,
         version,
         asset,
         sums.as_deref(),
         signature.as_deref(),
         keys,
-    )
+    ) {
+        Ok(hash) => Ok(hash),
+        Err(_) if repo == LAUNCHER_REPO && sums.is_none() && signature.is_none() => {
+            Ok(String::new())
+        }
+        Err(e) if repo == LAUNCHER_REPO => fork_digest(sums.as_deref(), asset).ok_or(e),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

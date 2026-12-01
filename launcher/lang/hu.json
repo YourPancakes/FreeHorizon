@@ -1381,5 +1381,10 @@
   "Offline Profile · plays": "Offline profil · játék",
   "Profiles": "Profilok",
   "Switch profiles or add a new offline nickname.": "Válts profilt, vagy adj meg új offline játékosnevet.",
-  "WARNING": "FIGYELMEZTETÉS"
+  "WARNING": "FIGYELMEZTETÉS",
+  "Edit": "Szerkesztés",
+  "Rename profile": "Profil átnevezése",
+  "Player Profile": "Játékosprofil",
+  "Save Name": "Név mentése",
+  "Set your offline nickname below. This name is used in game worlds and on local servers.": "Állítsd be lent az offline beceneved. Ez a név a világokban és a helyi szervereken jelenik meg."
 }

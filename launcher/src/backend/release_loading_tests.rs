@@ -121,10 +121,7 @@ fn publish_games_before_older_launcher_fallback() {
         },
     )
     .unwrap();
-    assert_eq!(
-        *events.borrow(),
-        ["releases", "fallback", "fallback", "fallback"]
-    );
+    assert_eq!(*events.borrow(), ["releases", "fallback", "fallback"]);
     assert_eq!(result.launcher.is_some(), LAUNCHER_ASSET.is_some());
 }
 
@@ -168,7 +165,7 @@ fn empty_or_prebuilt_only_fork_has_no_game_or_launcher_update() {
                 |list| {
                     launcher_releases_in_with(list, |url| {
                         assert!(
-                            url.starts_with(&format!("https://api.github.com/repos/{LAUNCHER_REPO}/"))
+                            url.starts_with("https://api.github.com/repos/horizon-rust/horizon/")
                         );
                         Ok(missing.clone())
                     })
@@ -209,31 +206,33 @@ fn each_platform_download_is_bound_to_the_fork_not_the_provider_url() {
         .map(|name| serde_json::json!({"name": name, "size": 9,
             "browser_download_url": "https://github.com/horizon-rust/horizon/releases/download/wrong/file"}))
         .collect();
-    let game_list = serde_json::json!([{ "tag_name": "v0.9.9", "assets": assets }]);
-    for (os, arch, game, _) in platforms {
-        let (game_asset, _) = platform_assets(os, arch).unwrap();
-        let parsed = parse_releases(&game_list, Some(game_asset), is_game_tag);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(
-            parsed[0].asset,
-            Some((format!("https://github.com/{REPO}/releases/download/v0.9.9/{game}"), 9))
-        );
-    }
-    if let Some(asset) = launcher_asset() {
-        let list = serde_json::json!([{
-            "tag_name": "v0.9.9",
-            "assets": [{"name": asset, "size": 9,
-                "browser_download_url": "https://github.com/horizon-rust/horizon/releases/download/wrong/file"}]
-        }]);
-        let parsed = launcher_releases_in_with(&serde_json::json!([]), |url| {
-            assert!(url.starts_with(&format!("https://api.github.com/repos/{LAUNCHER_REPO}/")));
-            Ok(Some(list.clone()))
-        });
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(
-            parsed[0].asset,
-            Some((format!("https://github.com/{LAUNCHER_REPO}/releases/download/v0.9.9/{asset}"), 9))
-        );
+    let list = serde_json::json!([
+        {"tag_name": "v0.9.9", "assets": assets},
+        {"tag_name": "launcher@0.9.9", "assets": assets}
+    ]);
+    for (os, arch, game, launcher) in platforms {
+        let (game_asset, launcher_asset) = platform_assets(os, arch).unwrap();
+        for (asset, keep, expected, tag) in [
+            (game_asset, is_game_tag as fn(&str) -> bool, game, "v0.9.9"),
+            (
+                launcher_asset,
+                is_launcher_tag as fn(&str) -> bool,
+                launcher,
+                "launcher@0.9.9",
+            ),
+        ] {
+            let parsed = parse_releases(&list, Some(asset), keep);
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(
+                parsed[0].asset,
+                Some((
+                    format!(
+                        "https://github.com/horizon-rust/horizon/releases/download/{tag}/{expected}"
+                    ),
+                    9
+                ))
+            );
+        }
     }
 }
 

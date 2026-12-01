@@ -178,6 +178,8 @@ impl Launcher {
             player_name_focused: false,
             player_name_focus: cx.focus_handle(),
             confirm_delete_all: false,
+            confirm_remove_profile: None,
+            rename_profile: None,
             settings,
             settings_save_error: None,
             links: backend::Links::default(),

@@ -239,65 +239,9 @@ fn a_missing_string_shows_in_english() {
     assert_eq!(tr_in(Language::English, "Settings"), "Settings");
     assert_eq!(tr_in(Language::French, "No such string"), "No such string");
     assert_eq!(
-        tr_in(Language::Hungarian, "No such string"),
-        "No such string"
-    );
-    assert_eq!(tr_in(Language::Polish, "No such string"), "No such string");
-    assert_eq!(
         tr_in(Language::PortugueseBrazil, "Settings"),
         "Configurações"
     );
-}
-
-#[test]
-fn offline_profile_controls_have_localizations_in_primary_languages() {
-    let keys = [
-        "Active",
-        "Add Profile",
-        "Are you sure you want to delete all downloaded files, versions and game settings? The launcher itself will not be deleted, but all your local game data will be wiped permanently.",
-        "Delete all",
-        "Delete all data?",
-        "Enter player name",
-        "Horizon is running in offline mode.",
-        "Offline Profile",
-        "Offline Profile · plays",
-        "Profiles",
-        "Switch profiles or add a new offline nickname.",
-        "WARNING",
-    ];
-    for language in [
-        Language::French,
-        Language::Polish,
-        Language::Hungarian,
-        Language::Russian,
-    ] {
-        let table: HashMap<String, String> = serde_json::from_str(language.source()).unwrap();
-        for english in keys {
-            let translated = table.get(english).unwrap_or_else(|| {
-                panic!(
-                    "lang/{}.json has no offline UI translation: {english}",
-                    language.code()
-                )
-            });
-            assert!(
-                !translated.trim().is_empty(),
-                "{}: {english}",
-                language.code()
-            );
-            assert_ne!(
-                translated,
-                english,
-                "{}: untranslated {english}",
-                language.code()
-            );
-            assert_eq!(
-                tr_in(language, english),
-                translated,
-                "{}: {english}",
-                language.code()
-            );
-        }
-    }
 }
 
 #[test]

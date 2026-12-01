@@ -1816,6 +1816,33 @@ impl Accounts {
         }
     }
 
+    /// Renames an offline profile in place: a player's UUID comes from the name, so both
+    /// change together while the profile keeps its row and the choice of who plays.
+    pub fn rename_offline(&mut self, uuid: &str, name: &str) -> Result<(), String> {
+        let final_name = name.trim();
+        if final_name.is_empty() {
+            return Err("A profile needs a name.".into());
+        }
+        let new_uuid = format!(
+            "{:032x}",
+            horizon_platform::protocol::offline_uuid(final_name)
+        );
+        let Some(index) = self.accounts.iter().position(|a| a.uuid == uuid) else {
+            return Err("That profile is gone.".into());
+        };
+        if new_uuid != uuid && self.accounts.iter().any(|a| a.uuid == new_uuid) {
+            return Err("A profile with that name already exists.".into());
+        }
+        let mut account = self.accounts.remove(index);
+        account.name = final_name.to_string();
+        account.uuid = new_uuid.clone();
+        self.accounts.insert(index, account);
+        if self.selected.as_deref() == Some(uuid) {
+            self.selected = Some(new_uuid);
+        }
+        Ok(())
+    }
+
     /// Plays as the signed-in account `uuid`.
     pub fn play_as(&mut self, uuid: &str) -> Result<(), String> {
         if !self.accounts.iter().any(|a| a.uuid == uuid) {

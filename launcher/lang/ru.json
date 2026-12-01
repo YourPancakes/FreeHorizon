@@ -1381,5 +1381,10 @@
   "Offline Profile · plays": "Автономный профиль · играет",
   "Profiles": "Профили",
   "Switch profiles or add a new offline nickname.": "Переключите профиль или добавьте новое имя для автономной игры.",
-  "WARNING": "ВНИМАНИЕ"
+  "WARNING": "ВНИМАНИЕ",
+  "Edit": "Изменить",
+  "Rename profile": "Переименовать профиль",
+  "Player Profile": "Профиль игрока",
+  "Save Name": "Сохранить имя",
+  "Set your offline nickname below. This name is used in game worlds and on local servers.": "Задайте офлайн-ник ниже. Это имя используется в игровых мирах и на локальных серверах."
 }

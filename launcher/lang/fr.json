@@ -1381,5 +1381,10 @@
   "Offline Profile · plays": "Profil hors ligne · joue",
   "Profiles": "Profils",
   "Switch profiles or add a new offline nickname.": "Changez de profil ou ajoutez un nouveau pseudonyme hors ligne.",
-  "WARNING": "ATTENTION"
+  "WARNING": "ATTENTION",
+  "Edit": "Modifier",
+  "Rename profile": "Renommer le profil",
+  "Player Profile": "Profil du joueur",
+  "Save Name": "Enregistrer le nom",
+  "Set your offline nickname below. This name is used in game worlds and on local servers.": "Définissez votre pseudonyme hors ligne ci-dessous. Ce nom est utilisé dans les mondes et sur les serveurs locaux."
 }

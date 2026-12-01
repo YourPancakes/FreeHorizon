@@ -204,5 +204,109 @@ impl Launcher {
                     .child(line_edit::mouse(input_field, cx, |this| &mut this.player_name_input))
                     .child(div().flex().child(save_btn)),
             )
+            .child({
+                let now = self.accounts.selected.clone();
+                let pending = self.confirm_remove_profile.clone();
+                let mut list = div()
+                    .mt(px(18.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        ui::text(12., FontWeight::MEDIUM, 0.5)
+                            .line_height(px(18.))
+                            .child(tr("Profiles")),
+                    );
+                for (i, account) in self.accounts.accounts.clone().into_iter().enumerate() {
+                    let uuid = account.uuid.clone();
+                    let plays = now.as_deref() == Some(uuid.as_str());
+                    let armed = pending.as_deref() == Some(uuid.as_str());
+                    let pick = uuid.clone();
+                    let remove = uuid.clone();
+                    let edit = uuid.clone();
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("profile-{i}")))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .h(px(40.))
+                            .px(px(8.))
+                            .rounded(px(radius::CONTROL))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(white(0.05)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.confirm_remove_profile = None;
+                                this.play_as(&pick);
+                                cx.notify();
+                            }))
+                            .child(self.profile_heads.draw(
+                                Some(uuid.as_str()),
+                                24.,
+                                self.scale,
+                                &t,
+                            ))
+                            .child(
+                                ui::text(14., FontWeight::MEDIUM, if plays { 1.0 } else { 0.75 })
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(account.name.clone()),
+                            )
+                            .when(plays, |d| d.child(ui::dot(Tone::Live)))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("profile-edit-{i}")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(26.))
+                                    .rounded(px(radius::CONTROL))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(white(0.08)))
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.begin_rename(&edit, window, cx);
+                                        },
+                                    ))
+                                    .child(ui::icon("pencil-edit-02", 14., white(0.5))),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("profile-remove-{i}")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(26.))
+                                    .min_w(px(26.))
+                                    .px(px(if armed { 8. } else { 0. }))
+                                    .rounded(px(radius::CONTROL))
+                                    .when(armed, |d| d.bg(ui::danger()))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.opacity(0.85))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.confirm_remove_profile.as_deref()
+                                            == Some(remove.as_str())
+                                        {
+                                            this.remove_account(&remove);
+                                        } else {
+                                            this.confirm_remove_profile = Some(remove.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .when(armed, |d| {
+                                        d.child(
+                                            ui::text(12., FontWeight::MEDIUM, 1.0)
+                                                .child(tr("Delete")),
+                                        )
+                                    })
+                                    .when(!armed, |d| d.child(ui::icon("close", 14., white(0.5)))),
+                            ),
+                    );
+                }
+                list
+            })
     }
 }

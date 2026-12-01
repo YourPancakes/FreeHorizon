@@ -364,6 +364,9 @@ impl Render for Launcher {
         if self.confirm_delete_all {
             root = root.child(self.delete_all_modal(cx));
         }
+        if self.rename_profile.is_some() {
+            root = root.child(self.rename_modal(cx));
+        }
         if let Some(opening) = &self.opening {
             // The wordmark arrives letter by letter, then gives way to the launcher; a click or
             // a key skips ahead.
@@ -488,87 +491,6 @@ impl Launcher {
             opening.reveal.get_or_insert_with(Instant::now);
         }
     }
-    #[allow(dead_code)]
-    fn evaluation_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let t = self.theme;
-        let card = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .max_w(px(540.))
-            .bg(t.page)
-            .border_1()
-            .border_color(t.outline)
-            .rounded(px(theme::RADIUS))
-            .p(px(28.))
-            .gap(px(16.))
-            .child(
-                blocks::pixel(11., FontWeight::MEDIUM)
-                    .text_color(t.muted)
-                    .child(tr("FREE EVALUATION EDITION")),
-            )
-            .child(
-                blocks::pixel(20., FontWeight::SEMIBOLD)
-                    .text_color(t.ink)
-                    .child(tr("Information & Support")),
-            )
-            .child(
-                text(theme::UI)
-                    .text_color(t.ink)
-                    .line_height(px(22.))
-                    .child(tr(
-                        "You are using a Free evaluation edition. If you enjoy the game, \
-                         we recommend supporting the original creators and purchasing an official copy of Minecraft: Java Edition."
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt(px(14.))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(
-                                button("notice-sponsor", tr("Support Authors"), Kind::Secondary, &t)
-                                    .on_click(move |_, _, cx| cx.open_url("https://www.minecraft.net/")),
-                            )
-                            .child(
-                                button("notice-discord", tr("Join Discord"), Kind::Secondary, &t)
-                                    .on_click(move |_, _, cx| cx.open_url("https://discord.gg/horizon")),
-                            ),
-                    )
-                    .child(
-                        button("notice-ok", tr("OK"), Kind::Primary, &t).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.settings.evaluation_notice_seen = true;
-                                this.save_settings();
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            );
-
-        div()
-            .id("evaluation-modal")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .px(px(32.))
-            .py(px(24.))
-            .bg(t.page.opacity(0.92))
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .occlude()
-            .child(card)
-    }
-
     fn delete_all_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.theme;
         let card = div()
