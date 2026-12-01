@@ -21,6 +21,7 @@ launcher/src/account/tests.rs
 launcher/src/backend.rs
 launcher/src/backend/release_loading_tests.rs
 launcher/src/browser/tests.rs
+launcher/src/blocks_settings.rs
 launcher/src/cli.rs
 launcher/src/collection.rs
 launcher/src/frame.rs

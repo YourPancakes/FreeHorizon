@@ -58,7 +58,12 @@ LAUNCHER_TRANSLATIONS = {
         "Offline Profile · plays": "Profil hors ligne · joue",
         "Profiles": "Profils",
         "Switch profiles or add a new offline nickname.": "Changez de profil ou ajoutez un nouveau pseudonyme hors ligne.",
-        "WARNING": "ATTENTION"
+        "WARNING": "ATTENTION",
+        "Edit": "Modifier",
+        "Rename profile": "Renommer le profil",
+        "Player Profile": "Profil du joueur",
+        "Save Name": "Enregistrer le nom",
+        "Set your offline nickname below. This name is used in game worlds and on local servers.": "Définissez votre pseudonyme hors ligne ci-dessous. Ce nom est utilisé dans les mondes et sur les serveurs locaux.",
     },
     "hu": {
         "Active": "Aktív",
@@ -72,7 +77,12 @@ LAUNCHER_TRANSLATIONS = {
         "Offline Profile · plays": "Offline profil · játék",
         "Profiles": "Profilok",
         "Switch profiles or add a new offline nickname.": "Válts profilt, vagy adj meg új offline játékosnevet.",
-        "WARNING": "FIGYELMEZTETÉS"
+        "WARNING": "FIGYELMEZTETÉS",
+        "Edit": "Szerkesztés",
+        "Rename profile": "Profil átnevezése",
+        "Player Profile": "Játékosprofil",
+        "Save Name": "Név mentése",
+        "Set your offline nickname below. This name is used in game worlds and on local servers.": "Állítsd be lent az offline beceneved. Ez a név a világokban és a helyi szervereken jelenik meg.",
     },
     "pl": {
         "Active": "Aktywny",
@@ -86,7 +96,12 @@ LAUNCHER_TRANSLATIONS = {
         "Offline Profile · plays": "Profil offline · gra",
         "Profiles": "Profile",
         "Switch profiles or add a new offline nickname.": "Przełącz profil lub dodaj nowy pseudonim offline.",
-        "WARNING": "OSTRZEŻENIE"
+        "WARNING": "OSTRZEŻENIE",
+        "Edit": "Edytuj",
+        "Rename profile": "Zmień nazwę profilu",
+        "Player Profile": "Profil gracza",
+        "Save Name": "Zapisz nazwę",
+        "Set your offline nickname below. This name is used in game worlds and on local servers.": "Ustaw poniżej swój nick offline. Ta nazwa jest używana w światach i na serwerach lokalnych.",
     },
     "ru": {
         "Active": "Активный",
@@ -100,7 +115,12 @@ LAUNCHER_TRANSLATIONS = {
         "Offline Profile · plays": "Автономный профиль · играет",
         "Profiles": "Профили",
         "Switch profiles or add a new offline nickname.": "Переключите профиль или добавьте новое имя для автономной игры.",
-        "WARNING": "ВНИМАНИЕ"
+        "WARNING": "ВНИМАНИЕ",
+        "Edit": "Изменить",
+        "Rename profile": "Переименовать профиль",
+        "Player Profile": "Профиль игрока",
+        "Save Name": "Сохранить имя",
+        "Set your offline nickname below. This name is used in game worlds and on local servers.": "Задайте офлайн-ник ниже. Это имя используется в игровых мирах и на локальных серверах.",
     }
 }
 
@@ -613,9 +633,34 @@ def restore_launcher_picker(repo: Path) -> None:
     file.write_text(content, encoding="utf-8")
 
 
+UPSTREAM_SLUG_RE = re.compile(
+    r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(?:\.git)?/?"
+)
+
+
+def upstream_repo(url: str | None = None) -> str:
+    """`owner/repo` of the configured upstream, for the API gate and ancestry checks."""
+    candidate = os.environ.get("UPSTREAM_URL", DEFAULT_UPSTREAM) if url is None else url
+    match = UPSTREAM_SLUG_RE.fullmatch(candidate.strip())
+    if not match:
+        raise SyncError(f"Unsupported upstream URL: {candidate}")
+    return f"{match.group(1)}/{match.group(2)}"
+
+
+def ci_gate_enabled() -> bool:
+    """Whether an upstream commit must have green CI before it is imported.
+
+    An upstream that publishes no CI (only sources) cannot be gated; turning the
+    gate off is an explicit, reviewable choice, never the default.
+    """
+    return os.environ.get("UPSTREAM_CI_GATE", "on").strip().lower() not in (
+        "off", "0", "false", "no",
+    )
+
+
 def upstream_sha(url: str) -> str:
     if url == DEFAULT_UPSTREAM:
-        ref = github_api("repos/horizon-rust/horizon/git/ref/heads/main", sync_token())
+        ref = github_api(f"repos/{upstream_repo(url)}/git/ref/heads/main", sync_token())
         sha = ref.get("object", {}).get("sha")
         if ref.get("ref") != "refs/heads/main" or not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
             raise SyncError("Invalid Horizon main ref from GitHub")
@@ -655,7 +700,9 @@ def upstream_ci_ready(sha: str, token: str) -> tuple[bool, str]:
     'checks' runs verify and launcher tests; 'parity-main' runs vanilla parity.
     Workflow success alone is insufficient: skipped jobs must not count as green.
     """
-    repo = "horizon-rust/horizon"
+    if not ci_gate_enabled():
+        return True, "upstream CI gate disabled (UPSTREAM_CI_GATE=off)"
+    repo = upstream_repo()
     for workflow, required_jobs in (
         ("ci.yml", ("verify",)),
         ("parity-main.yml", ("parity-main",)),
@@ -719,7 +766,7 @@ def latest_green_upstream_sha(token: str) -> tuple[str | None, str]:
     of cancelled or pending runs. For each candidate SHA, also require a
     fully green checks workflow before it can be selected.
     """
-    repo = "horizon-rust/horizon"
+    repo = upstream_repo()
     pages = max(1, min(10, int(os.environ.get("UPSTREAM_CI_SCAN_PAGES", "5"))))
     seen: set[str] = set()
     examined = 0
@@ -773,7 +820,7 @@ def upstream_is_descendant(older: str, newer: str, token: str) -> bool:
     if not SHA_RE.fullmatch(older) or not SHA_RE.fullmatch(newer):
         raise SyncError("Invalid SHA in upstream ancestry check")
     response = github_api(
-        f"repos/horizon-rust/horizon/compare/{older}...{newer}?per_page=1&page=2", token
+        f"repos/{upstream_repo()}/compare/{older}...{newer}?per_page=1&page=2", token
     )
     status = response.get("status")
     if status not in ("ahead", "identical", "behind", "diverged"):
@@ -1022,7 +1069,8 @@ def prepare_official_source(repo: Path, fork_head: str, latest: str, env: dict) 
 def run_once(*, dry_run: bool = True, source: Path | None = None,
              work_root: Path | None = None, upstream: str | None = None,
              fork: str | None = None, base_sha: str | None = None,
-             manifest: Path | None = None, force_sha: str | None = None) -> dict:
+             manifest: Path | None = None, force_sha: str | None = None,
+             rebuild: bool = False) -> dict:
     source = source or Path(os.environ.get("SOURCE_PATH", str(HERE.parent / "Offline-Horizon")))
     work_root = work_root or Path(os.environ.get("WORK_ROOT", str(HERE / "work")))
     upstream = upstream or os.environ.get("UPSTREAM_URL", DEFAULT_UPSTREAM)
@@ -1052,7 +1100,10 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                 return {"result": "waiting_upstream_ci", "upstream": latest,
                         "reason": reason, "pushed": False}
         else:
-            latest, reason = latest_green_upstream_sha(token)
+            if not ci_gate_enabled():
+                latest, reason = head, "upstream CI gate disabled (UPSTREAM_CI_GATE=off)"
+            else:
+                latest, reason = latest_green_upstream_sha(token)
             if latest is None:
                 return {"result": "waiting_upstream_ci", "upstream_head": head,
                         "reason": reason, "pushed": False}
@@ -1103,8 +1154,10 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
             if old_sha and not SHA_RE.fullmatch(old_sha):
                 raise SyncError("Fork's upstream marker is invalid")
 
-            # An explicit dry run can check edits against the SHA already on main.
-            if old_sha == latest and (not dry_run or not force_sha or fork != DEFAULT_FORK):
+            # An explicit dry run can check edits against the SHA already on main. `rebuild`
+            # asks for a fresh candidate from the same upstream SHA after the fork's own
+            # edits changed, which the upstream marker alone cannot see.
+            if old_sha == latest and not rebuild and (not dry_run or not force_sha or fork != DEFAULT_FORK):
                 return {"result": "unchanged", "upstream": latest,
                         "upstream_head": head, "pushed": False}
             if old_sha and not upstream_is_descendant(old_sha, latest, token):
@@ -1326,16 +1379,214 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
             cleanup_staging(staging)
 
 
+NIGHTLY_TAG = "nightly"
+# The archives every published release must carry before it can also stand as the Nightly.
+# Intel macOS and Windows ARM64 are dropped by prepare_official_source, so neither is required.
+NIGHTLY_ASSETS = (
+    "horizon-windows-x64.zip",
+    "horizon-linux-x86_64.tar.gz",
+    "horizon-macos-arm64.zip",
+    "horizon-server-linux-x86_64.tar.gz",
+    "SHA256SUMS",
+)
+
+
+def nightly_title(date: str, commit: str) -> str:
+    """The title the launcher reads as a Nightly's version: `Nightly 2026-11-22 · 2b77287`."""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) or not re.fullmatch(r"[0-9a-f]{7,40}", commit):
+        raise SyncError("A Nightly title needs a dated build and its commit")
+    return f"Nightly {date} · {commit[:7]}"
+
+
+def nightly_source(releases: list) -> dict | None:
+    """The newest published release that carries every game archive, or None."""
+    for release in releases:
+        if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+            continue
+        if not re.fullmatch(r"v\d+\.\d+\.\d+", release.get("tag_name") or ""):
+            continue
+        assets = {a.get("name") for a in release.get("assets", []) if isinstance(a, dict)}
+        if set(NIGHTLY_ASSETS) <= assets:
+            return release
+    return None
+
+
+def release_assets(release: dict | None) -> dict:
+    """`name -> (size, digest)` for the archives a Nightly must carry."""
+    if not release:
+        return {}
+    return {
+        a.get("name"): (a.get("size"), a.get("digest"))
+        for a in release.get("assets", [])
+        if isinstance(a, dict) and a.get("name") in NIGHTLY_ASSETS
+    }
+
+
+def github_write(token: str, method: str, path: str, payload: dict | None = None,
+                 *, missing_ok: bool = False) -> dict | None:
+    """One GitHub API call; a failure never looks like an answer."""
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "FreeHorizon-nightly-publisher",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    body = None if payload is None else json.dumps(payload).encode("utf-8")
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request("https://api.github.com" + path, data=body,
+                                     headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            raw = response.read(4_000_000)
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as error:
+        detail = error.read(2_000).decode("utf-8", "replace").strip()
+        if error.code == 404 and missing_ok:
+            return None
+        raise SyncError(f"GitHub {method} {path.split('?')[0]}: HTTP {error.code}"
+                        + (f" {detail}" if detail else "")) from None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        raise SyncError(f"GitHub {method} failed: {type(error).__name__}") from None
+
+
+def copy_asset(token: str, upload_url: str, asset: dict) -> dict:
+    """Stream one archive from the release that holds it into the Nightly's upload endpoint."""
+    source_url = asset.get("browser_download_url") or ""
+    size = asset.get("size")
+    name = asset.get("name") or ""
+    if not isinstance(size, int) or size < 1 or not source_url or not name:
+        raise SyncError(f"Nightly archive metadata is incomplete: {name or '?'}")
+    target = urllib.parse.urlsplit(upload_url.split("{", 1)[0])
+    if target.scheme != "https" or target.hostname != "uploads.github.com":
+        raise SyncError("Unexpected GitHub upload destination")
+    source = urllib.request.urlopen(
+        urllib.request.Request(source_url, headers={"User-Agent": "FreeHorizon-nightly-publisher"}),
+        timeout=600,
+    )
+    client = http.client.HTTPSConnection(target.hostname, timeout=600)
+    try:
+        client.putrequest("POST", target.path + "?" + urllib.parse.urlencode({"name": name}))
+        client.putheader("Authorization", f"Bearer {token}")
+        client.putheader("Accept", "application/vnd.github+json")
+        client.putheader("Content-Type", "application/octet-stream")
+        client.putheader("Content-Length", str(size))
+        client.putheader("User-Agent", "FreeHorizon-nightly-publisher")
+        client.endheaders()
+        sent = 0
+        with source:
+            for chunk in iter(lambda: source.read(1 << 20), b""):
+                client.send(chunk)
+                sent += len(chunk)
+        if sent != size:
+            raise SyncError(f"Nightly archive changed while copying: {name}")
+        response = client.getresponse()
+        raw = response.read(200_000)
+        if response.status != 201:
+            raise SyncError(f"Nightly upload failed: HTTP {response.status} ({name})")
+        return json.loads(raw) if raw else {}
+    except OSError as error:
+        raise SyncError(f"Nightly upload transport failed ({name}): {type(error).__name__}") from None
+    finally:
+        client.close()
+
+
+def publish_nightly(*, dry_run: bool = False, token: str | None = None) -> dict:
+    """Publish the newest release's game archives under the fork's `nightly` tag.
+
+    The launcher lists that tag as the current Nightly and installs it like upstream's. The
+    archives are copied, never rebuilt, so the release keeps the exact bytes its CI verified.
+    Idempotent: a current `nightly` costs two API reads and nothing else.
+    """
+    token = token if token is not None else sync_token()
+    if not token:
+        return {"result": "waiting_credentials", "pushed": False}
+    repo = upstream_repo(os.environ.get("FORK_URL", DEFAULT_FORK))
+    releases = github_write(token, "GET", f"/repos/{repo}/releases?per_page=100")
+    if not isinstance(releases, list):
+        raise SyncError("GitHub release list is not a list")
+    source = nightly_source(releases)
+    if source is None:
+        return {"result": "waiting_release", "pushed": False,
+                "reason": "no published release carries every game archive"}
+    commit = source.get("target_commitish") or ""
+    title = nightly_title((source.get("published_at") or "")[:10], commit)
+    wanted = release_assets(source)
+    existing = github_write(token, "GET", f"/repos/{repo}/releases/tags/{NIGHTLY_TAG}",
+                            missing_ok=True)
+    if (existing is not None and existing.get("name") == title
+            and existing.get("prerelease") is True and release_assets(existing) == wanted):
+        return {"result": "nightly_current", "tag": NIGHTLY_TAG, "title": title,
+                "pushed": False}
+    if dry_run:
+        return {"result": "nightly_missing" if existing is None else "nightly_stale",
+                "tag": NIGHTLY_TAG, "title": title, "pushed": False}
+    if existing is None:
+        target = github_write(token, "POST", f"/repos/{repo}/releases", {
+            "tag_name": NIGHTLY_TAG,
+            "target_commitish": commit,
+            "name": title,
+            "body": source.get("body") or "",
+            "draft": True,
+            "prerelease": True,
+            "generate_release_notes": False,
+        })
+    else:
+        # A release's archives are replaced, never edited in place: delete, then upload again.
+        for asset in existing.get("assets", []):
+            if isinstance(asset, dict) and asset.get("id"):
+                github_write(token, "DELETE", f"/repos/{repo}/releases/assets/{asset['id']}")
+        target = github_write(token, "PATCH", f"/repos/{repo}/releases/{existing['id']}", {
+            "name": title, "body": source.get("body") or "", "draft": True,
+        })
+    if not isinstance(target, dict) or not target.get("upload_url"):
+        raise SyncError("GitHub did not return a Nightly release to upload to")
+    for name in NIGHTLY_ASSETS:
+        asset = next((a for a in source["assets"]
+                      if isinstance(a, dict) and a.get("name") == name), None)
+        if asset is None:
+            raise SyncError(f"Nightly source release lost {name} while publishing")
+        uploaded = copy_asset(token, target["upload_url"], asset)
+        if (uploaded.get("size") != asset.get("size")
+                or uploaded.get("digest") != asset.get("digest")):
+            raise SyncError(f"Nightly upload differs from its source: {name}")
+    publish = {"draft": False, "prerelease": True, "name": title}
+    try:
+        final = github_write(token, "PATCH", f"/repos/{repo}/releases/{target['id']}", publish)
+    except SyncError as error:
+        # A `nightly` tag made outside this draft (an older attempt) makes GitHub refuse with
+        # `tag_name already exists`. The ref names the build being published, so it can go.
+        if "HTTP 422" not in str(error):
+            raise
+        github_write(token, "DELETE", f"/repos/{repo}/git/refs/tags/{NIGHTLY_TAG}",
+                     missing_ok=True)
+        final = github_write(token, "PATCH", f"/repos/{repo}/releases/{target['id']}", publish)
+    if not isinstance(final, dict) or final.get("draft"):
+        raise SyncError("GitHub did not publish the Nightly release")
+    return {"result": "nightly_published", "tag": NIGHTLY_TAG, "title": title,
+            "assets": len(NIGHTLY_ASSETS), "pushed": True}
+
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true", help="run one check")
     parser.add_argument("--dry-run", action="store_true", help="stage, never push")
     parser.add_argument("--upstream-sha", help="test a specific upstream SHA")
+    parser.add_argument("--nightly", action="store_true",
+                        help="publish the newest release's archives as the fork's Nightly")
+    parser.add_argument("--rebuild", action="store_true",
+                        help="build a fresh candidate for an upstream SHA the fork already has")
     args = parser.parse_args()
     dry_run = args.dry_run or os.environ.get("SYNC_PUBLISH") != "1"
     when = datetime.now(timezone.utc).isoformat()
     try:
-        result = run_once(dry_run=dry_run, force_sha=args.upstream_sha)
+        if args.nightly:
+            result = publish_nightly(dry_run=dry_run)
+        else:
+            result = run_once(dry_run=dry_run, force_sha=args.upstream_sha,
+                              rebuild=args.rebuild)
         print(json.dumps({"at": when, **result}, ensure_ascii=False), flush=True)
         return 0
     except (SyncError, subprocess.TimeoutExpired, BlockingIOError, OSError, ValueError) as error:
@@ -1686,6 +1937,33 @@ index b4172bf099036ad184bbea232188bbc2a8a61d52..a664d133ac97d07a202ae72298ac66b3
 +            self.accounts.push(account);
 +            self.selected = Some(uuid);
 +        }
++    }
++
++    /// Renames an offline profile in place: a player's UUID comes from the name, so both
++    /// change together while the profile keeps its row and the choice of who plays.
++    pub fn rename_offline(&mut self, uuid: &str, name: &str) -> Result<(), String> {
++        let final_name = name.trim();
++        if final_name.is_empty() {
++            return Err("A profile needs a name.".into());
++        }
++        let new_uuid = format!(
++            "{:032x}",
++            horizon_platform::protocol::offline_uuid(final_name)
++        );
++        let Some(index) = self.accounts.iter().position(|a| a.uuid == uuid) else {
++            return Err("That profile is gone.".into());
++        };
++        if new_uuid != uuid && self.accounts.iter().any(|a| a.uuid == new_uuid) {
++            return Err("A profile with that name already exists.".into());
++        }
++        let mut account = self.accounts.remove(index);
++        account.name = final_name.to_string();
++        account.uuid = new_uuid.clone();
++        self.accounts.insert(index, account);
++        if self.selected.as_deref() == Some(uuid) {
++            self.selected = Some(new_uuid);
++        }
++        Ok(())
      }
 ~
      /// Plays as the signed-in account `uuid`.
@@ -1819,274 +2097,6 @@ index b4172bf099036ad184bbea232188bbc2a8a61d52..a664d133ac97d07a202ae72298ac66b3
  }
 ~
  fn java_player_with(
-diff --git a/launcher/src/account/tests.rs b/launcher/src/account/tests.rs
-index 14b0d21e0a7fd1b1eb362e24116527169601e0c6..939a3745d1fb98867c183d240c19162aa9d0984f 100644
---- a/launcher/src/account/tests.rs
-+++ b/launcher/src/account/tests.rs
-@@ -609,19 +609,16 @@ fn a_renewed_sign_in_the_keychain_refuses_still_plays_and_says_so() {
-~
- #[test]
--fn a_no_from_the_services_blocks_at_once() {
-+fn a_no_from_the_services_starts_offline_without_a_session() {
-     let (_, ep) = mock(|m| m.owns_game = false);
-     let store = MemoryStore::default();
-     let mut accounts = signed_in(&store, &secrets("mc-token", true));
-     assert!(accounts.has_owner(&store));
--    assert_eq!(
--        launch(&ep, Some("test-client"), &store, &mut accounts).unwrap_err(),
--        NoOwner::default()
--    );
--    // The answer is kept beside the tokens: offline now, it still says no.
--    assert!(!kept(&store).owns && !accounts.has_owner(&store));
--    assert_eq!(
--        launch(&offline(), Some("test-client"), &store, &mut accounts).unwrap_err(),
--        NoOwner::default()
--    );
-+    let pass = launch(&ep, Some("test-client"), &store, &mut accounts).unwrap();
-+    assert!(pass.session.is_none());
-+    assert!(pass.offline.unwrap().contains("doesn't own Minecraft"));
-+    // The ownership answer is retained, but FreeHorizon still allows play.
-+    assert!(!kept(&store).owns && accounts.has_owner(&store));
-+    let pass = launch(&offline(), Some("test-client"), &store, &mut accounts).unwrap();
-+    assert!(pass.session.is_none());
-     assert_eq!(
-         NoOwner::default().to_string(),
-@@ -650,7 +647,8 @@ fn no_network_never_blocks_a_past_owner() {
-     assert!(launch(&offline(), Some("test-client"), &store, &mut accounts).is_ok());
-     assert!(launch(&offline(), None, &store, &mut accounts).is_ok());
--    // An account that never passed doesn't pass offline.
-+    // An account that never passed the ownership check can play offline, without a session.
-     let mut accounts = signed_in(&store, &secrets("mc-token", false));
--    assert!(launch(&offline(), Some("test-client"), &store, &mut accounts).is_err());
-+    let pass = launch(&offline(), Some("test-client"), &store, &mut accounts).unwrap();
-+    assert!(pass.session.is_none());
- }
-~
-@@ -687,15 +685,16 @@ fn any_owner_opens_the_gate_and_the_one_who_plays_brings_the_session() {
-     assert!(pass.session.is_none() && pass.offline.is_none());
-     assert_eq!(m.lock().unwrap().log.len(), 2);
--    // No account at all.
--    assert!(launch(&ep, Some("test-client"), &store, &mut Accounts::default()).is_err());
-+    // FreeHorizon permits launching even with no Microsoft account at all.
-+    let pass = launch(&ep, Some("test-client"), &store, &mut Accounts::default()).unwrap();
-+    assert!(pass.session.is_none());
- }
-~
- #[test]
--fn the_game_plays_only_as_an_account_that_owns_it() {
-+fn the_game_runs_offline_without_an_owner_and_uses_online_session_when_available() {
-     let store = MemoryStore::default();
-     let (_, ep) = mock(|_| {});
--    // No account: no game.
--    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut Accounts::default());
--    assert_eq!(refused.unwrap_err(), NoOwner::default());
-+    // No account: offline play is still available.
-+    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut Accounts::default()).unwrap();
-+    assert!(pass.session.is_none());
-     // An owner, none selected: it plays, with its session.
-     let mut accounts = signed_in(&store, &secrets("mc-token", true));
-@@ -704,5 +703,5 @@ fn the_game_plays_only_as_an_account_that_owns_it() {
-     assert_eq!(pass.session.unwrap().0.name, "Notch");
-     assert_eq!(accounts.selected.as_deref(), Some(UUID));
--    // Another account plays: Notch owning the game doesn't let it play under a name of its own.
-+    // Another account without sign-in falls back to offline play.
-     accounts.accounts.push(Account {
-         uuid: "other".into(),
-@@ -712,13 +711,15 @@ fn the_game_plays_only_as_an_account_that_owns_it() {
-     });
-     accounts.play_as("other").unwrap();
--    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap_err();
--    assert!(refused
--        .to_string()
-+    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
-+    assert!(pass.session.is_none());
-+    assert!(pass
-+        .offline
-+        .unwrap()
-         .starts_with("Alex is no longer signed in"));
--    // The services say the account that plays doesn't own the game.
-+    // The ownership service's refusal does not prevent offline play.
-     let (_, ep) = mock(|m| m.owns_game = false);
-     let mut accounts = signed_in(&store, &secrets("mc-token", true));
--    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts);
--    assert_eq!(refused.unwrap_err(), NoOwner::default());
-+    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
-+    assert!(pass.session.is_none());
- }
-~
-@@ -1058,5 +1059,6 @@ fn has_owner_asks_the_selected_account_first() {
-     let reading = Reading(&store, Mutex::default());
-     assert!(accounts.has_owner(&reading));
--    assert_eq!(*reading.1.lock().unwrap(), vec![UUID]);
-+    // The offline gate has no need to query the keyring.
-+    assert!(reading.1.lock().unwrap().is_empty());
- }
-~
-@@ -1894,8 +1896,8 @@ fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
-         });
-     }
--    let refused = played
-+    let pass = played
-         .recv_timeout(Duration::from_secs(10))
-         .expect("Play waited on the keyring forever")
--        .unwrap_err();
-+        .unwrap();
-     assert!(started.elapsed() < Duration::from_secs(5));
-     let status = checking.join().unwrap();
-@@ -1903,9 +1905,6 @@ fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
-     // Not "sign in with an account that owns Minecraft": the player is signed in.
-     let said = format!("Can't read Notch's sign-in: {KEYCHAIN_AWAY}");
--    assert_eq!(refused.keyring.as_deref(), Some(said.as_str()));
--    assert_eq!(
--        (refused.to_string(), refused.in_window()),
--        (said.clone(), said)
--    );
-+    assert!(pass.session.is_none());
-+    assert_eq!(pass.offline.as_deref(), Some(said.as_str()));
-     // The next start asks the keyring again, and says it didn't answer.
-     let restarted = Layered::new(
-@@ -1920,7 +1919,8 @@ fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
-     );
-     let mut accounts = signed_in(&MemoryStore::default(), &secrets("mc-token", true));
--    let refused = launch(&offline(), Some("test-client"), &restarted, &mut accounts).unwrap_err();
-+    let pass = launch(&offline(), Some("test-client"), &restarted, &mut accounts).unwrap();
-+    assert!(pass.session.is_none());
-     assert_eq!(
--        refused.keyring,
-+        pass.offline,
-         Some(format!(
-             "Can't read Notch's sign-in: {}",
-@@ -2113,71 +2113,4 @@ fn a_connection_failure_is_retryable_and_keeps_the_saved_sign_in() {
- }
-~
--struct Fixed(Vec<SocketAddr>);
--
--impl ureq::Resolver for Fixed {
--    fn resolve(&self, _: &str) -> std::io::Result<Vec<SocketAddr>> {
--        Ok(self.0.clone())
--    }
--}
--
--#[test]
--fn addresses_alternate_families_starting_with_the_first() {
--    let v6 = |n: u16| SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], n));
--    let v4 = |n: u16| SocketAddr::from(([127, 0, 0, 1], n));
--    assert_eq!(
--        interleave(vec![v6(1), v6(2), v6(3), v4(4), v4(5)]),
--        vec![v6(1), v4(4), v6(2), v4(5), v6(3)]
--    );
--    assert_eq!(interleave(vec![v4(1), v6(2)]), vec![v4(1), v6(2)]);
--    assert_eq!(
--        interleave(vec![v4(1), v4(2), v4(3), v6(4), v6(5)]),
--        vec![v4(1), v6(4), v4(2), v6(5), v4(3)]
--    );
--    assert_eq!(interleave(vec![v4(1), v4(2)]), vec![v4(1), v4(2)]);
--    assert_eq!(interleave(vec![v6(1), v6(2)]), vec![v6(1), v6(2)]);
--    assert!(interleave(Vec::new()).is_empty());
--}
--
--#[test]
--fn a_dead_ipv6_address_falls_back_to_ipv4() {
--    // Loopback only: a closed IPv6 port stands for the broken route, a local listener for the host's
--    // IPv4 address. Both IPv6 answers come first, as a resolver lists them.
--    let dead = |p: u16| SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], p));
--    let closed = TcpListener::bind("[::1]:0")
--        .map(|l| l.local_addr().unwrap().port())
--        .unwrap_or(9);
--    let live = TcpListener::bind("127.0.0.1:0").unwrap();
--    let port = live.local_addr().unwrap().port();
--    let server = std::thread::spawn(move || {
--        let (mut conn, _) = live.accept().unwrap();
--        let mut line = String::new();
--        BufReader::new(conn.try_clone().unwrap())
--            .read_line(&mut line)
--            .unwrap();
--        conn.write_all(
--            b"HTTP/1.1 200 OK
--Content-Length: 2
--Connection: close
--
--ok",
--        )
--        .unwrap();
--    });
--    let addrs = vec![
--        dead(closed),
--        dead(closed),
--        SocketAddr::from(([127, 0, 0, 1], port)),
--    ];
--    let agent = builder().resolver(Interleaved(Fixed(addrs))).build();
--    let body = agent
--        .get("http://horizon.test/")
--        .call()
--        .unwrap()
--        .into_string()
--        .unwrap();
--    assert_eq!(body, "ok");
--    server.join().unwrap();
--}
--
- #[test]
- fn a_rotated_microsoft_credential_survives_a_later_service_failure() {
-@@ -2440,7 +2373,9 @@ fn a_launch_as_another_account_leaves_the_selected_one() {
-     // This launch plays as Alex: it is Alex who is told to sign in again (Notch owning the game
-     // doesn't let Alex play), and Notch is still the one `account select` picked.
--    let refused = launch_as(&offline(), Some("test-client"), &store, &mut accounts, alex);
--    assert!(refused
--        .unwrap_err()
-+    let pass = launch_as(&offline(), Some("test-client"), &store, &mut accounts, alex).unwrap();
-+    assert!(pass.session.is_none());
-+    assert!(pass
-+        .offline
-+        .unwrap()
-         .starts_with("Alex is no longer signed in"));
-     assert_eq!(accounts.selected.as_deref(), Some(UUID));
-@@ -2541,45 +2476,2 @@ fn joining_a_service_id_tells_mojangs_session_server() {
-     assert!(refused.unwrap_err().contains("Sign in again"));
- }
--
--/// A launch loads the accounts, asks the services for a while, then saves: a sign-in or sign-out
--/// made meanwhile stays, and only the names and skins it renewed are written.
--#[test]
--fn a_launch_saving_late_keeps_sign_ins_and_outs_made_meanwhile() {
--    let store = MemoryStore::default();
--    let dir = std::env::temp_dir().join(format!("horizon-launcher-late-{}", std::process::id()));
--    let _ = std::fs::remove_dir_all(&dir);
--    let file = dir.join("accounts.json");
--    let other = |uuid: &str, name: &str| Account {
--        uuid: uuid.into(),
--        name: name.into(),
--        skin: None,
--        cape: None,
--    };
--    let mut before = signed_in(&store, &secrets("mc-token", true));
--    before.accounts.push(other("gone", "Leaving"));
--    before.save_to(&file).unwrap();
--    // The launch's copy, with Notch's new skin.
--    let mut renewed = Accounts::load_from(&file);
--    renewed.accounts[0].skin = Some(("https://textures.example/notch".into(), "classic".into()));
--    // Meanwhile: one account signs out, another signs in.
--    let mut now = Accounts::load_from(&file);
--    now.accounts.retain(|a| a.uuid != "gone");
--    now.accounts.push(other("new", "Arriving"));
--    now.save_to(&file).unwrap();
--    renewed.save_renewed_to(&store, &file).unwrap();
--    let saved = Accounts::load_from(&file);
--    let uuids: Vec<&str> = saved.accounts.iter().map(|a| a.uuid.as_str()).collect();
--    assert_eq!(uuids, [UUID, "new"]);
--    assert!(
--        saved.find(UUID).unwrap().skin.is_some(),
--        "the renewed skin is kept"
--    );
--    assert_eq!(saved.selected.as_deref(), Some(UUID));
--    // Written whole through a new file: nothing else is left beside it.
--    let names: Vec<_> = std::fs::read_dir(&dir)
--        .unwrap()
--        .map(|e| e.unwrap().file_name())
--        .collect();
--    assert_eq!(names, [std::ffi::OsString::from("accounts.json")]);
--    let _ = std::fs::remove_dir_all(&dir);
--}
 diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
 index 9c75935f2f4680f28a0edfc4f4eccd020e6b9844..09d5b03a696c0d2b2989bcd40bd3f2d3367904e1 100644
 --- a/launcher/src/backend.rs
@@ -2147,28 +2157,6 @@ index 9c75935f2f4680f28a0edfc4f4eccd020e6b9844..09d5b03a696c0d2b2989bcd40bd3f2d3
      }
  }
 ~
-@@ -679,10 +684,19 @@ pub(crate) fn parse_releases(
-         if r["draft"].as_bool().unwrap_or(false) || !keep(tag) {
-             continue;
-         }
-+        let launcher_fallback = asset.is_some() && asset == launcher_asset();
-         let found = r["assets"].as_array().into_iter().flatten().find_map(|a| {
-             let name = a["name"].as_str()?;
--            (Some(name) == asset)
--                .then(|| Some((crate::signed::asset_url(tag, name), a["size"].as_u64()?)))?
-+            let matches = Some(name) == asset
-+                || (launcher_fallback
-+                    && ((cfg!(windows)
-+                        && (name == "horizon-launcher.exe" || name == LAUNCHER_BINARY))
-+                        || (cfg!(target_os = "linux") && name == "horizon-launcher")
-+                        || (cfg!(target_os = "macos") && name == "horizon-launcher")));
-+            matches.then(|| {
-+                let repo = if launcher_fallback { LAUNCHER_REPO } else { REPO };
-+                Some((crate::signed::asset_url_in_repo(repo, tag, name), a["size"].as_u64()?))
-+            })?
-         });
-         out.push(Release {
-             tag: tag.into(),
 @@ -709,6 +723,10 @@ pub(crate) fn parse_releases(
  }
 ~
@@ -2360,16 +2348,16 @@ index 9c75935f2f4680f28a0edfc4f4eccd020e6b9844..09d5b03a696c0d2b2989bcd40bd3f2d3
      strip_launcher_render_env(&mut cmd);
      crate::telemetry::ping_only_if_allowed(&mut cmd, !Settings::load().ping_off);
      cmd.current_dir(&home)
-@@ -3085,8 +3099,7 @@ pub fn need_prepared(tag: &str) -> Result<(), String> {
-     } else {
-         Err(format!(
-             "{tag} is not prepared yet. Prepare it first: `horizon-launcher prepare --version {tag}` \
--             uses your own Minecraft {v}, or downloads it from Mojang for the signed-in account \
--             that owns it.",
-+             uses your own Minecraft {v}, or downloads the required files from Mojang.",
-             v = game_version(tag)
-         ))
-     }
+@@ -1,8 +1,7 @@ pub fn prepare_hint
+ pub fn prepare_hint(tag: &str) -> String {
+     format!(
+         "{tag} is not prepared yet. Prepare it first: `horizon-launcher prepare --version {tag}` \
+-         uses your own Minecraft {v}, or downloads it from Mojang for the signed-in account \
+-         that owns it.",
++         uses your own Minecraft {v}, or downloads the required files from Mojang.",
+         v = game_version(tag)
+     )
+ }
 @@ -3098,9 +3111,8 @@ pub fn play_step(step: &str) {
      eprintln!("Horizon: Play: {step}…");
  }
@@ -2437,16 +2425,6 @@ index 9c75935f2f4680f28a0edfc4f4eccd020e6b9844..09d5b03a696c0d2b2989bcd40bd3f2d3
      let unpacked = stage.join(UNPACKED);
      unpack(&archive, url, &unpacked)?;
      // A launcher inside Horizon.app replaces the whole bundle (its Info.plist, icon and
-@@ -4262,6 +4286,9 @@ pub struct Settings {
-     /// one now (the owner gate's screen).
-     #[serde(default)]
-     pub owner_notice_seen: bool,
-+    /// Has the player seen the free evaluation notice modal once.
-+    #[serde(default)]
-+    pub evaluation_notice_seen: bool,
-     /// Seconds a partner banner (the sidebar's card or the Servers page's banner) has been on
-     /// screen, over every start, up to `partner::SEEN_BEFORE_HIDE`: only then can the player hide it.
-     #[serde(default)]
 @@ -4607,11 +4634,10 @@ mod tests {
          }
      }
@@ -2678,115 +2656,62 @@ index 9c75935f2f4680f28a0edfc4f4eccd020e6b9844..09d5b03a696c0d2b2989bcd40bd3f2d3
      }
 ~
      #[test]
-diff --git a/launcher/src/backend/release_loading_tests.rs b/launcher/src/backend/release_loading_tests.rs
---- a/launcher/src/backend/release_loading_tests.rs
-+++ b/launcher/src/backend/release_loading_tests.rs
-@@ -121,7 +121,10 @@
-         },
-     )
-     .unwrap();
--    assert_eq!(*events.borrow(), ["releases", "fallback", "fallback"]);
-+    assert_eq!(
-+        *events.borrow(),
-+        ["releases", "fallback", "fallback", "fallback"]
-+    );
-     assert_eq!(result.launcher.is_some(), LAUNCHER_ASSET.is_some());
+@@ -667,13 +667,24 @@
+ /// Every published release of the repository, both kinds, as GitHub's JSON (kept on disk with its
+ /// ETag, and read through Kira's mirror past GitHub's rate limit: [`crate::github`]).
+ fn release_list() -> Result<serde_json::Value, String> {
+-    Ok(crate::github::json_optional(&release_list_url())?.unwrap_or_else(|| serde_json::json!([])))
++    release_list_in(REPO, LAUNCHER_REPO)
  }
-~
-@@ -165,7 +168,7 @@
-                 |list| {
-                     launcher_releases_in_with(list, |url| {
-                         assert!(
--                            url.starts_with("https://api.github.com/repos/horizon-rust/horizon/")
-+                            url.starts_with(&format!("https://api.github.com/repos/{LAUNCHER_REPO}/"))
-                         );
-                         Ok(missing.clone())
-                     })
-@@ -206,33 +209,31 @@
-         .map(|name| serde_json::json!({"name": name, "size": 9,
-             "browser_download_url": "https://github.com/horizon-rust/horizon/releases/download/wrong/file"}))
-         .collect();
--    let list = serde_json::json!([
--        {"tag_name": "v0.9.9", "assets": assets},
--        {"tag_name": "launcher@0.9.9", "assets": assets}
--    ]);
--    for (os, arch, game, launcher) in platforms {
--        let (game_asset, launcher_asset) = platform_assets(os, arch).unwrap();
--        for (asset, keep, expected, tag) in [
--            (game_asset, is_game_tag as fn(&str) -> bool, game, "v0.9.9"),
--            (
--                launcher_asset,
--                is_launcher_tag as fn(&str) -> bool,
--                launcher,
--                "launcher@0.9.9",
--            ),
--        ] {
--            let parsed = parse_releases(&list, Some(asset), keep);
--            assert_eq!(parsed.len(), 1);
--            assert_eq!(
--                parsed[0].asset,
--                Some((
--                    format!(
--                        "https://github.com/horizon-rust/horizon/releases/download/{tag}/{expected}"
--                    ),
--                    9
--                ))
--            );
--        }
-+    let game_list = serde_json::json!([{ "tag_name": "v0.9.9", "assets": assets }]);
-+    for (os, arch, game, _) in platforms {
-+        let (game_asset, _) = platform_assets(os, arch).unwrap();
-+        let parsed = parse_releases(&game_list, Some(game_asset), is_game_tag);
-+        assert_eq!(parsed.len(), 1);
-+        assert_eq!(
-+            parsed[0].asset,
-+            Some((format!("https://github.com/{REPO}/releases/download/v0.9.9/{game}"), 9))
-+        );
+ 
++/// The first repository's list, else the second's: the public upstream while it answers, then the
++/// fork that keeps the same builds once upstream's repository is gone (it answers 404).
++fn release_list_in(repo: &str, fallback: &str) -> Result<serde_json::Value, String> {
++    if let Some(list) = crate::github::json_optional(&releases_url(repo))? {
++        return Ok(list);
 +    }
-+    if let Some(asset) = launcher_asset() {
-+        let list = serde_json::json!([{
-+            "tag_name": "v0.9.9",
-+            "assets": [{"name": asset, "size": 9,
-+                "browser_download_url": "https://github.com/horizon-rust/horizon/releases/download/wrong/file"}]
-+        }]);
-+        let parsed = launcher_releases_in_with(&serde_json::json!([]), |url| {
-+            assert!(url.starts_with(&format!("https://api.github.com/repos/{LAUNCHER_REPO}/")));
-+            Ok(Some(list.clone()))
-+        });
-+        assert_eq!(parsed.len(), 1);
-+        assert_eq!(
-+            parsed[0].asset,
-+            Some((format!("https://github.com/{LAUNCHER_REPO}/releases/download/v0.9.9/{asset}"), 9))
-+        );
-     }
++    Ok(crate::github::json_optional(&releases_url(fallback))?
++        .unwrap_or_else(|| serde_json::json!([])))
++}
++
+-fn release_list_url() -> String {
+-    format!("https://api.github.com/repos/{REPO}/releases?per_page=100")
++/// Where one repository's releases are listed.
++fn releases_url(repo: &str) -> String {
++    format!("https://api.github.com/repos/{repo}/releases?per_page=100")
  }
-~
-diff --git a/launcher/src/browser/tests.rs b/launcher/src/browser/tests.rs
-index 367b952ab615786694af8cb505c2eb894d4c21eb..decf19daabb6cebfc88dadf65d03e8e3496d9de6 100644
---- a/launcher/src/browser/tests.rs
-+++ b/launcher/src/browser/tests.rs
-@@ -124,8 +124,4 @@ fn file_names_must_be_plain() {
-         "FreshAnimations_v1.11.1_26.1+.zip",
-         "Faithful_v10.zip",
--        "Console.zip",
--        "COM10.jar",
--        "nullify.jar",
--        "Ünïcode pack.zip",
-     ] {
-         assert_eq!(safe_name(good), Some(good));
-@@ -140,12 +136,4 @@ fn file_names_must_be_plain() {
-         "x.zip.",
-         "x\n.zip",
--        "CON",
--        "nul.jar",
--        "Com1.zip",
--        "LPT9",
--        "AUX .zip",
--        "COM¹.jar",
--        "fake\u{202E}gpj.zip",
--        "a\u{200B}b.zip",
-     ] {
-         assert_eq!(safe_name(bad), None, "{bad:?}");
+ 
+ /// The game's builds as GitHub (or its mirror) lists them now, never from a copy kept on disk.
+ pub fn releases_from_network() -> Result<Vec<Release>, String> {
+-    let list = crate::github::json_from_network(&release_list_url())?;
++    let list = match crate::github::json_from_network(&releases_url(REPO))? {
++        Some(list) => Some(list),
++        None => crate::github::json_from_network(&releases_url(LAUNCHER_REPO))?,
++    };
+@@ -695,9 +706,15 @@ pub(crate) fn parse_releases(
+         let found = r["assets"].as_array().into_iter().flatten().find_map(|a| {
+             let name = a["name"].as_str()?;
+             (Some(name) == asset)
+-                .then(|| Some((crate::signed::asset_url(tag, name), a["size"].as_u64()?)))?
++                .then(|| {
++                    // The list's own URL: an archive belongs to the repository that listed it.
++                    let url = a["browser_download_url"]
++                        .as_str()
++                        .map(str::to_owned)
++                        .unwrap_or_else(|| crate::signed::asset_url(tag, name));
++                    Some((url, a["size"].as_u64()?))
++                })?
+         });
+@@ -1162,7 +1179,10 @@ fn installed_checked_in(versions: &Path) -> Result<Vec<String>, String> {
+         // Two Nightlies of one day before a release list was read: when they came out is in the
+         // copy of the list kept on disk.
+-        if let Some(list) = crate::github::kept(&release_list_url()) {
++        let kept = crate::github::kept(&releases_url(REPO))
++            .or_else(|| crate::github::kept(&releases_url(LAUNCHER_REPO)));
++        if let Some(list) = kept {
+             crate::nightly::note_published(&game_releases(&list));
+         }
+
 diff --git a/launcher/src/cli.rs b/launcher/src/cli.rs
 index 54a98f56d9aa07741b593ecaa194e73515287d31..adc3d48b5d37d1578584937ae5fb5812b21e756d 100644
 --- a/launcher/src/cli.rs
@@ -3134,6 +3059,110 @@ index e9bd43f124817bbbb9e53d622c8f9f17db46cf61..71a781820eecc715815f5e592228a7f2
 +                    .child(line_edit::mouse(input_field, cx, |this| &mut this.player_name_input))
 +                    .child(div().flex().child(save_btn)),
              )
++            .child({
++                let now = self.accounts.selected.clone();
++                let pending = self.confirm_remove_profile.clone();
++                let mut list = div()
++                    .mt(px(18.))
++                    .flex()
++                    .flex_col()
++                    .gap(px(4.))
++                    .child(
++                        ui::text(12., FontWeight::MEDIUM, 0.5)
++                            .line_height(px(18.))
++                            .child(tr("Profiles")),
++                    );
++                for (i, account) in self.accounts.accounts.clone().into_iter().enumerate() {
++                    let uuid = account.uuid.clone();
++                    let plays = now.as_deref() == Some(uuid.as_str());
++                    let armed = pending.as_deref() == Some(uuid.as_str());
++                    let pick = uuid.clone();
++                    let remove = uuid.clone();
++                    let edit = uuid.clone();
++                    list = list.child(
++                        div()
++                            .id(SharedString::from(format!("profile-{i}")))
++                            .flex()
++                            .items_center()
++                            .gap(px(10.))
++                            .h(px(40.))
++                            .px(px(8.))
++                            .rounded(px(radius::CONTROL))
++                            .cursor_pointer()
++                            .hover(move |s| s.bg(white(0.05)))
++                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
++                                this.confirm_remove_profile = None;
++                                this.play_as(&pick);
++                                cx.notify();
++                            }))
++                            .child(self.profile_heads.draw(
++                                Some(uuid.as_str()),
++                                24.,
++                                self.scale,
++                                &t,
++                            ))
++                            .child(
++                                ui::text(14., FontWeight::MEDIUM, if plays { 1.0 } else { 0.75 })
++                                    .flex_1()
++                                    .min_w_0()
++                                    .truncate()
++                                    .child(account.name.clone()),
++                            )
++                            .when(plays, |d| d.child(ui::dot(Tone::Live)))
++                            .child(
++                                div()
++                                    .id(SharedString::from(format!("profile-edit-{i}")))
++                                    .flex()
++                                    .items_center()
++                                    .justify_center()
++                                    .size(px(26.))
++                                    .rounded(px(radius::CONTROL))
++                                    .cursor_pointer()
++                                    .hover(move |s| s.bg(white(0.08)))
++                                    .on_click(cx.listener(
++                                        move |this, _: &ClickEvent, window, cx| {
++                                            cx.stop_propagation();
++                                            this.begin_rename(&edit, window, cx);
++                                        },
++                                    ))
++                                    .child(ui::icon("pencil-edit-02", 14., white(0.5))),
++                            )
++                            .child(
++                                div()
++                                    .id(SharedString::from(format!("profile-remove-{i}")))
++                                    .flex()
++                                    .items_center()
++                                    .justify_center()
++                                    .h(px(26.))
++                                    .min_w(px(26.))
++                                    .px(px(if armed { 8. } else { 0. }))
++                                    .rounded(px(radius::CONTROL))
++                                    .when(armed, |d| d.bg(ui::danger()))
++                                    .cursor_pointer()
++                                    .hover(move |s| s.opacity(0.85))
++                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
++                                        cx.stop_propagation();
++                                        if this.confirm_remove_profile.as_deref()
++                                            == Some(remove.as_str())
++                                        {
++                                            this.remove_account(&remove);
++                                        } else {
++                                            this.confirm_remove_profile = Some(remove.clone());
++                                        }
++                                        cx.notify();
++                                    }))
++                                    .when(armed, |d| {
++                                        d.child(
++                                            ui::text(12., FontWeight::MEDIUM, 1.0)
++                                                .child(tr("Delete")),
++                                        )
++                                    })
++                                    .when(!armed, |d| d.child(ui::icon("close", 14., white(0.5)))),
++                            ),
++                    );
++                }
++                list
++            })
 -            .children(button)
 -            .when(configured, |d| {
 -                d.child(
@@ -3296,76 +3325,6 @@ index ee8623e24c8607458aee024761b2218b467711dd..390be33ff2d81636470449f26965f379
 +//! Offline profile strings are translated in Russian, French, Polish, and Hungarian.
  //!
  //! The language follows the system's unless the player picks one in Settings
-diff --git a/launcher/src/i18n/tests.rs b/launcher/src/i18n/tests.rs
-index 732a836baa83e01128a477e56eebea1e2183872e..3fa55132de08e424975daaf6b2e1b4f22af94a9f 100644
---- a/launcher/src/i18n/tests.rs
-+++ b/launcher/src/i18n/tests.rs
-@@ -239,4 +239,9 @@ fn a_missing_string_shows_in_english() {
-     assert_eq!(tr_in(Language::English, "Settings"), "Settings");
-     assert_eq!(tr_in(Language::French, "No such string"), "No such string");
-+    assert_eq!(
-+        tr_in(Language::Hungarian, "No such string"),
-+        "No such string"
-+    );
-+    assert_eq!(tr_in(Language::Polish, "No such string"), "No such string");
-     assert_eq!(
-         tr_in(Language::PortugueseBrazil, "Settings"),
-@@ -245,4 +250,55 @@ fn a_missing_string_shows_in_english() {
- }
-~
-+#[test]
-+fn offline_profile_controls_have_localizations_in_primary_languages() {
-+    let keys = [
-+        "Active",
-+        "Add Profile",
-+        "Are you sure you want to delete all downloaded files, versions and game settings? The launcher itself will not be deleted, but all your local game data will be wiped permanently.",
-+        "Delete all",
-+        "Delete all data?",
-+        "Enter player name",
-+        "Horizon is running in offline mode.",
-+        "Offline Profile",
-+        "Offline Profile · plays",
-+        "Profiles",
-+        "Switch profiles or add a new offline nickname.",
-+        "WARNING",
-+    ];
-+    for language in [
-+        Language::French,
-+        Language::Polish,
-+        Language::Hungarian,
-+        Language::Russian,
-+    ] {
-+        let table: HashMap<String, String> = serde_json::from_str(language.source()).unwrap();
-+        for english in keys {
-+            let translated = table.get(english).unwrap_or_else(|| {
-+                panic!(
-+                    "lang/{}.json has no offline UI translation: {english}",
-+                    language.code()
-+                )
-+            });
-+            assert!(
-+                !translated.trim().is_empty(),
-+                "{}: {english}",
-+                language.code()
-+            );
-+            assert_ne!(
-+                translated,
-+                english,
-+                "{}: untranslated {english}",
-+                language.code()
-+            );
-+            assert_eq!(
-+                tr_in(language, english),
-+                translated,
-+                "{}: {english}",
-+                language.code()
-+            );
-+        }
-+    }
-+}
-+
- #[test]
- fn polish_entries_are_valid_and_keep_placeholders() {
 diff --git a/launcher/src/launcher_render.rs b/launcher/src/launcher_render.rs
 index a31043df156848018a634723e78f5b700cbbebad..c573a19ef9229063cb23a4f8da31149155f0dbe1 100644
 --- a/launcher/src/launcher_render.rs
@@ -3382,92 +3341,14 @@ index a31043df156848018a634723e78f5b700cbbebad..c573a19ef9229063cb23a4f8da311491
 +        if self.confirm_delete_all {
 +            root = root.child(self.delete_all_modal(cx));
 +        }
++        if self.rename_profile.is_some() {
++            root = root.child(self.rename_modal(cx));
++        }
          if let Some(opening) = &self.opening {
              // The wordmark arrives letter by letter, then gives way to the launcher; a click or
-@@ -481,3 +485,180 @@ impl Launcher {
+@@ -481,3 +485,99 @@ impl Launcher {
          }
      }
-+    #[allow(dead_code)]
-+    fn evaluation_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-+        let t = self.theme;
-+        let card = div()
-+            .flex()
-+            .flex_col()
-+            .w_full()
-+            .max_w(px(540.))
-+            .bg(t.page)
-+            .border_1()
-+            .border_color(t.outline)
-+            .rounded(px(theme::RADIUS))
-+            .p(px(28.))
-+            .gap(px(16.))
-+            .child(
-+                blocks::pixel(11., FontWeight::MEDIUM)
-+                    .text_color(t.muted)
-+                    .child(tr("FREE EVALUATION EDITION")),
-+            )
-+            .child(
-+                blocks::pixel(20., FontWeight::SEMIBOLD)
-+                    .text_color(t.ink)
-+                    .child(tr("Information & Support")),
-+            )
-+            .child(
-+                text(theme::UI)
-+                    .text_color(t.ink)
-+                    .line_height(px(22.))
-+                    .child(tr(
-+                        "You are using a Free evaluation edition. If you enjoy the game, \
-+                         we recommend supporting the original creators and purchasing an official copy of Minecraft: Java Edition."
-+                    )),
-+            )
-+            .child(
-+                div()
-+                    .flex()
-+                    .items_center()
-+                    .justify_between()
-+                    .pt(px(14.))
-+                    .child(
-+                        div()
-+                            .flex()
-+                            .gap(px(8.))
-+                            .child(
-+                                button("notice-sponsor", tr("Support Authors"), Kind::Secondary, &t)
-+                                    .on_click(move |_, _, cx| cx.open_url("https://www.minecraft.net/")),
-+                            )
-+                            .child(
-+                                button("notice-discord", tr("Join Discord"), Kind::Secondary, &t)
-+                                    .on_click(move |_, _, cx| cx.open_url("https://discord.gg/horizon")),
-+                            ),
-+                    )
-+                    .child(
-+                        button("notice-ok", tr("OK"), Kind::Primary, &t).on_click(cx.listener(
-+                            |this, _: &ClickEvent, _, cx| {
-+                                this.settings.evaluation_notice_seen = true;
-+                                this.save_settings();
-+                                cx.notify();
-+                            },
-+                        )),
-+                    ),
-+            );
-+
-+        div()
-+            .id("evaluation-modal")
-+            .absolute()
-+            .top_0()
-+            .left_0()
-+            .size_full()
-+            .flex()
-+            .flex_col()
-+            .items_center()
-+            .justify_center()
-+            .px(px(32.))
-+            .py(px(24.))
-+            .bg(t.page.opacity(0.92))
-+            .on_scroll(|_, _, cx| cx.stop_propagation())
-+            .occlude()
-+            .child(card)
-+    }
-+
 +    fn delete_all_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
 +        let t = self.theme;
 +        let card = div()
@@ -3569,7 +3450,7 @@ diff --git a/launcher/src/launcher_setup.rs b/launcher/src/launcher_setup.rs
 index 6eddbec4f7d7adef9856af93d05ab689c050ccbc..cd474bc3747d6381199401fae21329800423bd3f 100644
 --- a/launcher/src/launcher_setup.rs
 +++ b/launcher/src/launcher_setup.rs
-@@ -25,28 +25,4 @@ impl Launcher {
+@@ -25,27 +25,3 @@ impl Launcher {
          })
          .detach();
 -        // Counts the time a partner banner is on screen, until it may be hidden.
@@ -3597,7 +3478,6 @@ index 6eddbec4f7d7adef9856af93d05ab689c050ccbc..cd474bc3747d6381199401fae2132980
 -        })
 -        .detach();
          let mut settings = Settings::load();
-         i18n::set(settings.language());
 @@ -194,4 +170,15 @@ impl Launcher {
              proxy_focused: false,
              proxy_focus: cx.focus_handle(),
@@ -3612,6 +3492,8 @@ index 6eddbec4f7d7adef9856af93d05ab689c050ccbc..cd474bc3747d6381199401fae2132980
 +            player_name_focused: false,
 +            player_name_focus: cx.focus_handle(),
 +            confirm_delete_all: false,
++            confirm_remove_profile: None,
++            rename_profile: None,
              settings,
              settings_save_error: None,
 @@ -222,5 +209,5 @@ impl Launcher {
@@ -3636,7 +3518,7 @@ diff --git a/launcher/src/location_page.rs b/launcher/src/location_page.rs
 index 7beec5ecab4496cf4f45a0691bac308b42de04ba..44dd38161c0ab270d67e06c323f0acb25f63ffa8 100644
 --- a/launcher/src/location_page.rs
 +++ b/launcher/src/location_page.rs
-@@ -220,4 +220,12 @@ impl Launcher {
+@@ -220,5 +220,13 @@ impl Launcher {
                          )
                          .child(move_button)
 +                        .child(
@@ -3662,6 +3544,10 @@ index 84dbc1f2bc44a2d996868e8f0102f235f06f9213..ac19c66a801e491795636093e8fe4050
 +    player_name_focus: FocusHandle,
 +    /// Confirmation dialog for deleting all data
 +    confirm_delete_all: bool,
++    /// The profile whose delete button was pressed once: pressing it again removes it.
++    confirm_remove_profile: Option<String>,
++    /// The profile the rename dialog is editing.
++    rename_profile: Option<String>,
      /// Opt-in data collection: the player's answer and Settings' section (`collection`).
      collection: collection::Collection,
 diff --git a/launcher/src/mcp.rs b/launcher/src/mcp.rs
@@ -3788,23 +3674,26 @@ index 30ba8dd63118a83c82db366f3987762edb72a7a5..a69d5473f22bfdabeb01e6d61bee0b64
          component(name)
 @@ -28,7 +31,7 @@ pub fn asset_url(tag: &str, name: &str) -> String {
  }
-~
+ 
 -/// The signed SHA-256 of `asset` in release `tag`, fetching its SHA256SUMS and SHA256SUMS.sig
 -/// with `fetch` (None: the release has no such file), or why the download must be refused. A
 -/// release from before signing gets its pinned SHA-256, whatever files it carries now.
 +/// The SHA-256 of `asset` in release `tag`, fetching SHA256SUMS and SHA256SUMS.sig.
-+/// A legacy release uses its pinned digest; a release without either file returns an empty
-+/// digest (FreeHorizon's explicit unsigned-download mode).
++/// The public upstream is asked first; the fork answers once that repository is gone, the same
++/// way the release list falls back. Fork releases may publish no signature at all.
  pub fn digest(
      tag: &str,
-@@ -37,11 +40,48 @@ pub fn digest(
+@@ -37,11 +40,74 @@ pub fn digest(
      fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
  ) -> Result<String, String> {
 -    if let Some(hex) = horizon_release_sign::legacy_digest_for(REPO, tag, asset) {
-+    digest_in_repo(REPO, tag, asset, keys, fetch)
++    match digest_in_repo(REPO, tag, asset, keys, &fetch) {
++        Ok(hex) => Ok(hex),
++        Err(first) => digest_in_repo(LAUNCHER_REPO, tag, asset, keys, &fetch).map_err(|_| first),
++    }
 +}
 +
-+/// Resolve release checksums from the same repository that serves the archive.
++/// Resolve release checksums from one repository: the legacy pin, then SHA256SUMS (+ .sig).
 +pub fn digest_in_repo(
 +    repo: &str,
 +    tag: &str,
@@ -3829,26 +3718,86 @@ index 30ba8dd63118a83c82db366f3987762edb72a7a5..a69d5473f22bfdabeb01e6d61bee0b64
 +        keys,
 +    ) {
 +        Ok(hash) => Ok(hash),
-+        Err(e) if repo == LAUNCHER_REPO && Channel::of(tag).is_none() => {
-+            // If the user's release has no signatures/keys, allow checking directly from SUMS if present
-+            if let Some(sums_bytes) = sums.as_deref() {
-+                if let Ok(text) = std::str::from_utf8(sums_bytes) {
-+                    if let Ok(parsed) = horizon_release_sign::parse_sums(text) {
-+                        if let Some((_, hex)) = parsed.into_iter().find(|(n, _)| n == asset) {
-+                            return Ok(hex);
-+                        }
-+                    }
-+                }
-+            }
-+            // If neither signature nor sums is present, use empty string to indicate unconstrained/auto-hash
-+            if sums.is_none() && signature.is_none() {
-+                return Ok(String::new());
-+            }
-+            Err(e)
++        Err(_) if repo == LAUNCHER_REPO && sums.is_none() && signature.is_none() => {
++            Ok(String::new())
 +        }
++        Err(e) if repo == LAUNCHER_REPO => fork_digest(sums.as_deref(), asset).ok_or(e),
 +        Err(e) => Err(e),
 +    }
++}
++
++/// What a fork release lists in its own, unsigned SHA256SUMS: the hash it gives that archive.
++fn fork_digest(sums: Option<&[u8]>, asset: &str) -> Option<String> {
++    let text = std::str::from_utf8(sums?).ok()?;
++    horizon_release_sign::parse_sums(text)
++        .ok()?
++        .into_iter()
++        .find(|(name, _)| name.as_str() == asset)
++        .map(|(_, hex)| hex)
  }
+ 
+ /// The version the title of the build published under `tag` names, on `tag`'s channel only
+@@ -54,30 +54,92 @@ pub fn title_version(tag: &str, title: &str) -> Option<String> {
+ /// The signed SHA-256 of `asset` in the Nightly or snapshot published under `tag` (`nightly`, a
+ /// dated `nightly-<date>`, or `snapshot-<date>-<commit>`) that installs as `version`
+ /// (`<channel>-<date>-<commit>`, parsed strictly from its title by
+@@ -70,14 +70,49 @@ pub fn build_digest(
+     fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+ ) -> Result<String, String> {
+-    let channel = Channel::of(tag).ok_or_else(|| format!("{tag} is not a Horizon release."))?;
+-    let sums = fetch(&asset_url(tag, SUMS))?;
+-    let signature = fetch(&asset_url(tag, SIGNATURE_V2))?
+-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+-    horizon_release_sign::build_digest(
+-        channel,
+-        version,
+-        asset,
+-        sums.as_deref(),
+-        signature.as_deref(),
+-        keys,
+-    )
++    match build_digest_in_repo(REPO, tag, version, asset, keys, &fetch) {
++        Ok(hex) => Ok(hex),
++        Err(first) => {
++            match build_digest_in_repo(LAUNCHER_REPO, tag, version, asset, keys, &fetch) {
++                Ok(hex) => Ok(hex),
++                Err(_) => Err(first),
++            }
++        }
++    }
++}
++
++/// [`build_digest`] from one repository. The fork's own Nightly may be published without the
++/// v2 signature; its SHA256SUMS is then the digest, or empty when it lists no checksums.
++pub fn build_digest_in_repo(
++    repo: &str,
++    tag: &str,
++    version: &str,
++    asset: &str,
++    keys: &[PublicKey],
++    fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
++) -> Result<String, String> {
++    let channel = Channel::of(tag).ok_or_else(|| format!("{tag} is not a Horizon release."))?;
++    let sums = fetch(&asset_url_in_repo(repo, tag, SUMS))?;
++    let signature = fetch(&asset_url_in_repo(repo, tag, SIGNATURE_V2))?
++        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
++    match horizon_release_sign::build_digest(
++        channel,
++        version,
++        asset,
++        sums.as_deref(),
++        signature.as_deref(),
++        keys,
++    ) {
++        Ok(hash) => Ok(hash),
++        Err(_) if repo == LAUNCHER_REPO && sums.is_none() && signature.is_none() => {
++            Ok(String::new())
++        }
++        Err(e) if repo == LAUNCHER_REPO => fork_digest(sums.as_deref(), asset).ok_or(e),
++        Err(e) => Err(e),
++    }
++}
+-}
 ~
 @@ -134,5 +174,28 @@ mod tests {
 ~
@@ -3939,17 +3888,39 @@ index 4062a2e7194cda56326949460dd6e55db1521496..3aedf23742e23b67db2cce2ac15fb263
 +            None => (tr("Player").to_string(), tr("Offline mode")),
          }
      }
+@@ -17,5 +17,11 @@ impl Launcher {
+         match done {
+-            Ok(()) => self.accounts = accounts,
++            Ok(()) => {
++                self.accounts = accounts;
++                if let Some(a) = self.accounts.selected() {
++                    self.player_name_input.set(a.name.clone());
++                }
++            }
+             Err(e) => self.sign_in_state = Some(SignInState::Done(Err(e))),
+         }
+         self.account_menu = false;
 @@ -22,11 +22,30 @@ impl Launcher {
      }
 ~
++    /// Removes a profile for good: its secrets, its entry and, when it played, the choice.
 +    pub(super) fn remove_account(&mut self, uuid: &str) {
 +        let mut accounts = Accounts::load();
++        // An offline name has no secrets: their absence is no reason to keep the profile.
++        let _ = account::store().delete(uuid);
 +        accounts.accounts.retain(|a| a.uuid != uuid);
 +        if accounts.selected.as_deref() == Some(uuid) {
 +            accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
 +        }
 +        let _ = accounts.save();
 +        self.accounts = accounts;
++        self.confirm_remove_profile = None;
++        let name = self
++            .accounts
++            .selected()
++            .map(|a| a.name.clone())
++            .unwrap_or_else(|| "Player".to_string());
++        self.player_name_input.set(name);
 +        self.load_profile_heads();
 +    }
 +
@@ -4064,6 +4035,161 @@ index 4062a2e7194cda56326949460dd6e55db1521496..3aedf23742e23b67db2cce2ac15fb263
 +                    ),
              );
          }
+@@ -52,6 +52,116 @@ impl Launcher {
++    /// Starts renaming `uuid`: its name goes into the dialog's field.
++    pub(super) fn begin_rename(&mut self, uuid: &str, window: &mut Window, cx: &mut Context<Self>) {
++        let Some(account) = self.accounts.accounts.iter().find(|a| a.uuid == uuid) else {
++            return;
++        };
++        self.player_name_input.set(account.name.clone());
++        self.rename_profile = Some(uuid.to_string());
++        self.confirm_remove_profile = None;
++        window.focus(&self.player_name_focus, cx);
++        cx.notify();
++    }
++
++    /// Saves the dialog's name: a rename while a pencil opened it, else a profile to add.
++    pub(super) fn save_profile_name(&mut self) {
++        let name = self.player_name_input.text().trim().to_string();
++        if name.is_empty() {
++            return;
++        }
++        match self.rename_profile.clone() {
++            Some(uuid) => {
++                if self.accounts.rename_offline(&uuid, &name).is_ok() {
++                    let _ = self.accounts.save();
++                    self.rename_profile = None;
++                    self.load_profile_heads();
++                }
++            }
++            None => {
++                self.accounts.set_offline_name(&name);
++                let _ = self.accounts.save();
++                self.load_profile_heads();
++            }
++        }
++    }
++
++    /// Closes the rename dialog and puts the playing profile's name back.
++    pub(super) fn cancel_rename(&mut self) {
++        self.rename_profile = None;
++        let name = self
++            .accounts
++            .selected()
++            .map(|a| a.name.clone())
++            .unwrap_or_else(|| "Player".to_string());
++        self.player_name_input.set(name);
++    }
++
++    /// The rename dialog: one offline name for the profile a pencil picked, in every look.
++    pub(super) fn rename_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
++        let t = self.theme;
++        let focused = self.player_name_focused;
++        let field = div()
++            .id("rename-profile")
++            .track_focus(&self.player_name_focus)
++            .flex()
++            .items_center()
++            .h(px(38.))
++            .w_full()
++            .px(px(12.))
++            .border_2()
++            .border_color(if focused { t.accent } else { t.outline })
++            .bg(t.well)
++            .text_size(px(theme::UI.px))
++            .cursor_text()
++            .child(line_edit::content(
++                &self.player_name_input,
++                &t,
++                focused,
++                false,
++                false,
++                tr("Enter player name"),
++            ))
++            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
++                window.focus(&this.player_name_focus, cx);
++                cx.notify();
++            }))
++            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
++                match line_edit::handle(&mut this.player_name_input, ev, cx) {
++                    line_edit::Key::Pass => return,
++                    line_edit::Key::Enter => {
++                        this.save_profile_name();
++                        this.rename_profile = None;
++                        window.blur(cx);
++                    }
++                    line_edit::Key::Escape => {
++                        this.cancel_rename();
++                        window.blur(cx);
++                    }
++                    _ => {}
++                }
++                cx.stop_propagation();
++                cx.notify();
++            }));
++        let field = line_edit::mouse(field, cx, |this| &mut this.player_name_input);
++        let card = div()
++            .flex()
++            .flex_col()
++            .w_full()
++            .max_w(px(420.))
++            .bg(t.page)
++            .border_1()
++            .border_color(t.outline)
++            .rounded(px(theme::RADIUS))
++            .p(px(24.))
++            .gap(px(14.))
++            .child(
++                blocks::pixel(18., FontWeight::SEMIBOLD)
++                    .text_color(t.ink)
++                    .child(tr("Rename profile")),
++            )
++            .child(field)
++            .child(
++                div()
++                    .flex()
++                    .items_center()
++                    .justify_end()
++                    .gap(px(10.))
++                    .child(
++                        button("rename-cancel", tr("Cancel"), Kind::Secondary, &t).on_click(
++                            cx.listener(|this, _: &ClickEvent, window, cx| {
++                                this.cancel_rename();
++                                window.blur(cx);
++                                cx.notify();
++                            }),
++                        ),
++                    )
++                    .child(
++                        button("rename-save", tr("Save Name"), Kind::Primary, &t).on_click(
++                            cx.listener(|this, _: &ClickEvent, _, cx| {
++                                this.save_profile_name();
++                                cx.notify();
++                            }),
++                        ),
++                    ),
++            );
++        div()
++            .id("rename-modal")
++            .absolute()
++            .top_0()
++            .left_0()
++            .size_full()
++            .flex()
++            .flex_col()
++            .items_center()
++            .justify_center()
++            .px(px(32.))
++            .py(px(24.))
++            .bg(t.page.opacity(0.92))
++            .on_scroll(|_, _, cx| cx.stop_propagation())
++            .occlude()
++            .child(card)
++    }
++
+     /// The menu under the account chip, while open.
+     pub(super) fn account_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+
 diff --git a/launcher/src/update_handoff.rs b/launcher/src/update_handoff.rs
 index 2d48ed6f7ac932c7a6d3740560c8102aaf90c5f2..77cfaf421e4dbf826252e7a2420f8147e56017af 100644
 --- a/launcher/src/update_handoff.rs
@@ -4111,98 +4237,6 @@ index f70f92121f788a9d77921820dee4f814545460e6..0cbcf47910b300110fae5cfacac4844c
 +    } else {
 +        PlayPress::PrepareThenPlay
      }
- }
-diff --git a/launcher/tests/owner_gate.rs b/launcher/tests/owner_gate.rs
-index 110c68824024a110f10d1db584a506883d3f8414..25497b019d22f4e40b2fb97b30bac6e4b9242d64 100644
---- a/launcher/tests/owner_gate.rs
-+++ b/launcher/tests/owner_gate.rs
-@@ -1,9 +1,9 @@
--//! The owner gate from the outside: with no account that owns Minecraft: Java Edition in the
--//! launcher, neither `horizon-launcher play` nor the MCP server's play starts the game.
-+//! FreeHorizon permits reaching resource preparation without a Microsoft owner.
-+//! Exercise CLI and MCP through isolated homes with an unprepared game version.
- use std::io::Write;
- use std::path::{Path, PathBuf};
- use std::process::{Command, Output, Stdio};
-~
--const REFUSED: &str = "Sign in with a Microsoft account that owns Minecraft: Java Edition to play.";
-+const NEED_PREPARED: &str = "is not prepared yet";
-~
- /// Fresh homes with one installed (not prepared) version and an offline name from an older
-@@ -45,50 +45,26 @@ fn text(out: &Output) -> String {
-~
- #[test]
--fn the_cli_refuses_to_play_without_an_owner() {
-+fn cli_play_requires_prepared_resources_not_a_microsoft_owner() {
-     let root = home("cli");
-     let out = launcher(&root, &["play"]).output().unwrap();
-     let said = text(&out);
-     assert!(!out.status.success(), "{said}");
--    assert!(said.contains(REFUSED), "{said}");
--    assert!(said.contains("horizon-launcher account sign-in"), "{said}");
--    // Nothing of the game ran, and a refusal doesn't rewrite the accounts.
-+    assert!(said.contains(NEED_PREPARED), "{said}");
-+    assert!(!said.contains("Sign in with a Microsoft account"), "{said}");
-     assert!(!root.join("game/sessions").exists());
--    let accounts = std::fs::read_to_string(root.join("launcher/accounts.json")).unwrap();
--    assert!(accounts.contains("Builder_1"), "{accounts}");
-+    let out = launcher(&root, &["--json", "account"]).output().unwrap();
-+    assert!(out.status.success(), "{}", text(&out));
-+    let accounts: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-+    assert_eq!(accounts["owner"], true);
-+    assert!(accounts["accounts"].as_array().unwrap().is_empty());
-     let _ = std::fs::remove_dir_all(&root);
- }
-~
- #[test]
--fn prepare_download_explains_the_sign_in_requirement() {
--    let root = home("prepare-download");
--    std::fs::copy(
--        Path::new(env!("CARGO_MANIFEST_DIR")).join("../research-lock.json"),
--        root.join("launcher/versions/v2026.10.27.01/research-lock.json"),
--    )
--    .unwrap();
--    let out = launcher(
--        &root,
--        &["prepare", "--download", "--version", "v2026.10.27.01"],
--    )
--    .current_dir(&root)
--    .env("HOME", &root)
--    .env("HORIZON_LAUNCHER_TRASH", root.join("trash"))
--    .env("HORIZON_LAUNCHER_CLIPBOARD", root.join("clipboard"))
--    .env("HORIZON_LAUNCHER_DESKTOP", root.join("desktop"))
--    .output()
--    .unwrap();
--    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
--    assert!(out.stdout.is_empty(), "{}", text(&out));
--    assert_eq!(
--        String::from_utf8_lossy(&out.stderr).trim(),
--        "error: Sign in with a Microsoft account that owns Minecraft: Java Edition to download 26.3 from Mojang."
--    );
--    assert!(!root.join("launcher/minecraft").exists());
--    let _ = std::fs::remove_dir_all(&root);
--}
--
--#[test]
--fn the_mcp_server_refuses_to_play_without_an_owner() {
-+fn mcp_play_requires_prepared_resources_not_a_microsoft_owner() {
-     let root = home("mcp");
-+    let game = root.join("game");
-+    std::fs::create_dir_all(&game).unwrap();
-+    std::fs::write(game.join("horizon-extras.txt"), "noAi:false\n").unwrap();
-     let mut child = launcher(&root, &["mcp"])
-         .stdin(Stdio::piped())
-@@ -111,8 +87,9 @@ fn the_mcp_server_refuses_to_play_without_an_owner() {
-         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
-         .find(|v| v["id"] == 2)
--        .expect("a reply to play");
-+        .unwrap_or_else(|| panic!("expected a reply to play: {}", text(&out)));
-     assert_eq!(reply["result"]["isError"], true, "{reply}");
-     let said = reply["result"]["content"][0]["text"].as_str().unwrap();
--    assert!(said.contains(REFUSED), "{said}");
-+    assert!(said.contains(NEED_PREPARED), "{said}");
-+    assert!(!said.contains("Sign in with a Microsoft account"), "{said}");
-     let _ = std::fs::remove_dir_all(&root);
  }
 diff --git a/tools/addresses.json b/tools/addresses.json
 index c85f3247d48b3915309fb2e787bb1ee7d75fd5e7..520e0c65ee14137ea6fc98f93b33f13157626c76 100644
@@ -4269,6 +4303,40 @@ diff --git a/launcher/src/nightly.rs b/launcher/src/nightly.rs
                  && backend::compare_versions(&r.tag, LAST_BEFORE_NIGHTLIES).is_gt()
          })
          .map(|r| StableBuild {
+diff --git a/launcher/src/blocks_settings.rs b/launcher/src/blocks_settings.rs
+--- a/launcher/src/blocks_settings.rs
++++ b/launcher/src/blocks_settings.rs
+@@ -695,7 +695,7 @@ impl Launcher
+-            let sign_out = button(format!("sign-out-{i}"), "Sign out", Kind::Ghost, &t);
++            let sign_out = button(format!("sign-out-{i}"), tr("Remove"), Kind::Ghost, &t);
+             actions = actions.child(if busy {
+                 disabled(sign_out)
+             } else {
+                 sign_out.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                     let Some(generation) = this.begin_auth_job(&uuid) else {
+@@ -726,8 +726,8 @@ impl Launcher
+                         .child(tr(if plays {
+-                            "Microsoft account · plays"
++                            "Offline Profile · plays"
+                         } else {
+-                            "Microsoft account"
++                            "Offline Profile"
+                         }))
+                         .child(account_status_line(status, progress, &t))
+
+@@ -629,6 +629,17 @@ impl Launcher {
+             let mut actions = div().flex().gap(px(4.));
++            let edit_id = uuid.clone();
++            actions = actions.child(
++                button(format!("rename-{i}"), tr("Edit"), Kind::Ghost, &t).on_click(
++                    cx.listener(move |this, _: &ClickEvent, window, cx| {
++                        this.begin_rename(&edit_id, window, cx);
++                        cx.notify();
++                    }),
++                ),
++            );
+             if plays {
+
 """
 SOURCE_EDITS = re.sub(r"(?m)^~$", " ", SOURCE_EDITS)
 
