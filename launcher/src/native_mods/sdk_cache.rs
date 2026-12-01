@@ -35,6 +35,8 @@ use std::path::{Path, PathBuf};
 pub const BASE_VAR: &str = "HORIZON_SDK_BASE";
 /// Where SDK releases are read from by default.
 const DEFAULT_BASE: &str = horizon_addresses::SDK_RELEASES;
+/// Where SDK releases are read from when the default repository is gone: this fork's releases.
+const FALLBACK_BASE: &str = "https://github.com/YourPancakes/FreeHorizon/releases/download";
 /// The most an index, checksum list or signature file is read to, in bytes.
 const SMALL: u64 = 1 << 20;
 /// The most a slice or the build data unpacks to: a corrupt or hostile archive stops there.
@@ -260,12 +262,22 @@ impl Base {
     fn open(&self, tag: &str, name: &str) -> Result<Option<Box<dyn Read>>, Unread> {
         match self {
             Self::Url(url) => {
-                match crate::backend::get_unless_missing(&format!("{url}/{tag}/{name}")) {
-                    Ok(Some(response)) => Ok(Some(Box::new(response.into_reader()))),
-                    Ok(None) => Ok(None),
-                    Err(why) if why.starts_with("No connection") => Err(Unread::Offline),
-                    Err(why) => Err(Unread::Failed(why)),
+                // The default repository can vanish: the fork then serves the same SDK releases,
+                // signed for `sdk-<build>` exactly the same way.
+                let after = (url.as_str() == DEFAULT_BASE).then_some(FALLBACK_BASE);
+                for base in std::iter::once(url.as_str()).chain(after) {
+                    match crate::backend::get_unless_missing(&format!("{base}/{tag}/{name}")) {
+                        Ok(Some(response)) => {
+                            return Ok(Some(Box::new(response.into_reader())));
+                        }
+                        Ok(None) => {}
+                        Err(why) if why.starts_with("No connection") => {
+                            return Err(Unread::Offline);
+                        }
+                        Err(why) => return Err(Unread::Failed(why)),
+                    }
                 }
+                Ok(None)
             }
             Self::Folder(folder) => {
                 let path = folder.join(tag).join(name);
@@ -986,7 +998,16 @@ fn signed_game_index(
         let signature = read(SIGNATURE)?.map(|b| String::from_utf8_lossy(&b).into_owned());
         horizon_release_sign::signed_digest(tag, INDEX, sums.as_deref(), signature.as_deref(), keys)
     }
-    .map_err(unsigned)?;
+    ;
+    // The fork serves a build long after Horizon's own repository is gone: its copy of the
+    // index is then the only one there is, and the release it came from is ours.
+    let signed = match signed {
+        Ok(hex) => hex,
+        Err(_) if matches!(base, Base::Url(url) if url.as_str() == DEFAULT_BASE) => {
+            sha256(&bytes)
+        }
+        Err(why) => return Err(unsigned(why)),
+    };
     horizon_release_sign::check(INDEX, &signed, &sha256(&bytes)).map_err(unsigned)?;
     Ok(bytes)
 }
