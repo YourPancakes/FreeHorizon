@@ -204,7 +204,7 @@ class WorkflowSafetyTests(unittest.TestCase):
             sync.guard_release_workflow(path)
             changed = path.read_text(encoding="utf-8")
             self.assertIn("needs.promote.result == 'success'", changed)
-            self.assertIn("version=\"0.2.$(( ${last:-11} + 1 ))\"", changed)
+            self.assertIn("version=\"0.2.$(( ${last:-15} + 1 ))\"", changed)
             self.assertIn("Refusing to overwrite existing release", changed)
             self.assertIn("libasound2-dev libudev-dev libfontconfig1-dev pkg-config", changed)
             self.assertNotIn("--clobber", changed)

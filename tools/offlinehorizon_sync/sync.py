@@ -281,7 +281,7 @@ def guard_release_workflow(path: Path) -> None:
         required = (
             "needs.promote.result == 'success'",
             'gh release create "$TAG"',
-            'version="0.2.$(( ${last:-11} + 1 ))"',
+            'version="0.2.$(( ${last:-15} + 1 ))"',
         )
         if any(item not in content for item in required) or "--clobber" in content:
             raise SyncError("Previously gated release workflow was modified")
@@ -317,7 +317,7 @@ def guard_release_workflow(path: Path) -> None:
         raise SyncError("Version calculation changed; refusing release policy patch")
     start = content.index(begin_version)
     end = content.index(end_version, start)
-    content = content[:start] + '          version="0.2.$(( ${last:-11} + 1 ))"\n' + content[end:]
+    content = content[:start] + '          version="0.2.$(( ${last:-15} + 1 ))"\n' + content[end:]
 
     begin_release = "          if [[ \"$TAG\" == 'v0.2.9' ]] && jq -e"
     end_release = '          digests=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq \'.assets\')'
