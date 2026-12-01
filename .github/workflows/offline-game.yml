@@ -72,7 +72,9 @@ jobs:
           fi
           # Increment independently of GitHub workflow run numbers and launcher tags.
           last=$(jq -r '.[].tag_name | select(test("^v0\\.2\\.[0-9]+$")) | sub("^v0\\.2\\."; "") | tonumber' <<< "$releases" | sort -n | tail -1)
-          version="0.2.$(( ${last:-11} + 1 ))"
+          # The public line reached v0.2.15 before the repository was replaced, so a
+          # history without releases continues from there instead of 0.2.12.
+          version="0.2.$(( ${last:-15} + 1 ))"
           echo "publish=true" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
