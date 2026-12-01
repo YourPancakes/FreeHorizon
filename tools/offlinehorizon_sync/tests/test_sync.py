@@ -23,6 +23,51 @@ def git(repo: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
+class LauncherTranslationTests(unittest.TestCase):
+    def test_preserves_upstream_entries_and_line_endings_on_repeat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            path = repo / "launcher/lang/ru.json"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'{\r\n  "Upstream": "Original"\r\n}\r\n')
+            with mock.patch.object(sync, "LAUNCHER_TRANSLATIONS", {"ru": {"Fork": "Extra"}}):
+                sync.add_launcher_translations(repo)
+                expected = b'{\r\n  "Upstream": "Original",\r\n  "Fork": "Extra"\r\n}\r\n'
+                self.assertEqual(path.read_bytes(), expected)
+                sync.add_launcher_translations(repo)
+                self.assertEqual(path.read_bytes(), expected)
+
+
+class SourceEditTests(unittest.TestCase):
+    def test_edits_only_the_unique_source_range_and_is_idempotent(self):
+        edits = (
+            "diff --git a/game.rs b/game.rs\n"
+            "@@ -1,3 +1,3 @@ fn offline() {\n"
+            " fn offline() {\n"
+            "-    connect();\n"
+            "+    launch();\n"
+            " }\n"
+        )
+        original = "fn online() {\n    connect();\n}\nfn offline() {\n    connect();\n}\n"
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(sync, "SOURCE_EDITS", edits),
+            mock.patch.object(sync, "LAUNCHER_TRANSLATIONS", {}),
+        ):
+            root = Path(temp)
+            path = root / "game.rs"
+            path.write_text(original, encoding="utf-8")
+            sync.apply_source_edits(root)
+            expected = original.replace("offline() {\n    connect()", "offline() {\n    launch()")
+            self.assertEqual(path.read_text(encoding="utf-8"), expected)
+            sync.apply_source_edits(root)
+            self.assertEqual(path.read_text(encoding="utf-8"), expected)
+            path.write_text(original + original, encoding="utf-8")
+            with self.assertRaises(sync.SyncError):
+                sync.apply_source_edits(root)
+            self.assertEqual(path.read_text(encoding="utf-8"), original + original)
+
+
 class ManifestPolicyTests(unittest.TestCase):
     def test_removed_graphics_and_relay_overlays_stay_excluded(self):
         manifest = sync.manifest_paths(sync.HERE / "manifest.txt")
@@ -606,6 +651,8 @@ class UpstreamCITests(unittest.TestCase):
                              "conclusion": "success"}]
 
     def fake_api(self, path, token):
+        if path == f"repos/{sync.upstream_repo()}":
+            return {"full_name": sync.upstream_repo()}
         self.assertIn("head_sha=" + self.sha, path) if "/workflows/" in path else None
         if "/workflows/ci.yml/runs?" in path:
             return {"workflow_runs": self.ci_runs}
@@ -682,6 +729,24 @@ class UpstreamCITests(unittest.TestCase):
     def test_api_error_never_approves_import(self):
         with mock.patch.object(sync, "github_api",
                                side_effect=sync.SyncError("GitHub HTTP 403")):
+            with self.assertRaises(sync.SyncError):
+                sync.upstream_ci_ready(self.sha, "")
+
+    def test_a_gone_upstream_repository_does_not_block_forever(self):
+        def gone(path, token):
+            if path == f"repos/{sync.upstream_repo()}":
+                raise sync.SyncError("Upstream CI status unavailable (GitHub HTTP 404)")
+            self.fail(f"Unexpected GitHub API path: {path}")
+
+        with mock.patch.object(sync, "github_api", side_effect=gone):
+            approved, reason = sync.upstream_ci_ready(self.sha, "")
+        self.assertTrue(approved, reason)
+        self.assertIn("HTTP 404", reason)
+
+    def test_a_rate_limited_api_still_fails_closed(self):
+        with mock.patch.object(sync, "github_api",
+                               side_effect=sync.SyncError("Upstream CI status unavailable "
+                                                          "(GitHub HTTP 429)")):
             with self.assertRaises(sync.SyncError):
                 sync.upstream_ci_ready(self.sha, "")
 

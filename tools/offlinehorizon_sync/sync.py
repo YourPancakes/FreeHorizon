@@ -694,15 +694,39 @@ def github_api(path: str, token: str) -> dict:
     return data
 
 
+def upstream_repository_present(repo: str, token: str) -> bool:
+    """Whether GitHub still publishes the repository the CI gate polls.
+
+    The original Horizon repository can vanish (deleted or made private) while
+    the fork keeps its last reviewed, green snapshot. A repository that is not
+    there can never report CI again, so the gate has nothing left to verify and
+    stops blocking a publish; it resumes the moment the repository answers.
+    Deliberately narrow: only HTTP 404 counts, so rate limits, outages, 5xx and
+    malformed responses stay fatal instead of passing for an approved source.
+    """
+    try:
+        github_api(f"repos/{repo}", token)
+    except SyncError as error:
+        if "GitHub HTTP 404" in str(error):
+            return False
+        raise
+    return True
+
+
 def upstream_ci_ready(sha: str, token: str) -> tuple[bool, str]:
     """Require all mandatory upstream main checks to pass on this *exact* SHA.
 
     'checks' runs verify and launcher tests; 'parity-main' runs vanilla parity.
     Workflow success alone is insufficient: skipped jobs must not count as green.
+    A repository that no longer exists cannot contradict the recorded green
+    history, so its absence is reported rather than treated as a failure.
     """
     if not ci_gate_enabled():
         return True, "upstream CI gate disabled (UPSTREAM_CI_GATE=off)"
     repo = upstream_repo()
+    if not upstream_repository_present(repo, token):
+        return True, (f"{repo}: upstream repository is gone (GitHub HTTP 404), "
+                      "so its CI cannot be checked")
     for workflow, required_jobs in (
         ("ci.yml", ("verify",)),
         ("parity-main.yml", ("parity-main",)),

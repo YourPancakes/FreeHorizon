@@ -24,6 +24,8 @@ class UpstreamLauncherJobCompatibilityTests(unittest.TestCase):
         ]
 
     def github_api(self, path, token):
+        if path == f"repos/{sync.upstream_repo()}":
+            return {"full_name": sync.upstream_repo()}
         if "/workflows/ci.yml/runs?" in path:
             return {"workflow_runs": [self.make_run(101)]}
         if "/workflows/parity-main.yml/runs?" in path:
