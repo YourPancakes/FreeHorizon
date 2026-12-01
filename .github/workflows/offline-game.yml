@@ -103,7 +103,9 @@ jobs:
             folder: horizon-macos-arm64
             extension: ''
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # A cold macos-15 build (game, tools, server, launcher, wasm) passes 90 minutes;
+    # the first run on a new candidate has no cache, so keep headroom above it.
+    timeout-minutes: 180
     env:
       HORIZON_VERSION: ${{ needs.source.outputs.version }}
       RUSTFLAGS: ${{ matrix.rustflags }}
