@@ -529,6 +529,10 @@ struct Launcher {
     player_name_focus: FocusHandle,
     /// Confirmation dialog for deleting all data
     confirm_delete_all: bool,
+    /// The profile whose delete button was pressed once: pressing it again removes it.
+    confirm_remove_profile: Option<String>,
+    /// The profile the rename dialog is editing.
+    rename_profile: Option<String>,
     /// Opt-in data collection: the player's answer and Settings' section (`collection`).
     collection: collection::Collection,
     /// Settings' "Connect an AI agent" (`agents_page`).

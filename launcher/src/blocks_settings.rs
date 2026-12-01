@@ -616,6 +616,15 @@ impl Launcher {
             let plays = selected.as_ref() == Some(&a.uuid);
             let uuid = a.uuid.clone();
             let mut actions = div().flex().gap(px(4.));
+            let edit_id = uuid.clone();
+            actions = actions.child(
+                button(format!("rename-{i}"), tr("Edit"), Kind::Ghost, &t).on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.begin_rename(&edit_id, window, cx);
+                        cx.notify();
+                    }),
+                ),
+            );
             if plays {
                 actions = actions.child(
                     button(format!("offline-{i}"), "Play offline", Kind::Ghost, &t).on_click(
@@ -681,7 +690,7 @@ impl Launcher {
                     cx.notify();
                 }))
             });
-            let sign_out = button(format!("sign-out-{i}"), "Sign out", Kind::Ghost, &t);
+            let sign_out = button(format!("sign-out-{i}"), tr("Remove"), Kind::Ghost, &t);
             actions = actions.child(if busy {
                 disabled(sign_out)
             } else {
@@ -713,9 +722,9 @@ impl Launcher {
                 Some(
                     div()
                         .child(tr(if plays {
-                            "Microsoft account · plays"
+                            "Offline Profile · plays"
                         } else {
-                            "Microsoft account"
+                            "Offline Profile"
                         }))
                         .child(account_status_line(status, progress, &t))
                         .when(!busy, |row| {

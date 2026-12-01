@@ -1,10 +1,10 @@
-//! FreeHorizon permits reaching resource preparation without a Microsoft owner.
-//! Exercise CLI and MCP through isolated homes with an unprepared game version.
+//! The owner gate from the outside: with no account that owns Minecraft: Java Edition in the
+//! launcher, neither `horizon-launcher play` nor the MCP server's play starts the game.
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-const NEED_PREPARED: &str = "is not prepared yet";
+const REFUSED: &str = "Sign in with a Microsoft account that owns Minecraft: Java Edition to play.";
 
 /// Fresh homes with one installed (not prepared) version and an offline name from an older
 /// launcher, as a player who played offline before the gate has.
@@ -44,28 +44,52 @@ fn text(out: &Output) -> String {
 }
 
 #[test]
-fn cli_play_requires_prepared_resources_not_a_microsoft_owner() {
+fn the_cli_refuses_to_play_without_an_owner() {
     let root = home("cli");
     let out = launcher(&root, &["play"]).output().unwrap();
     let said = text(&out);
     assert!(!out.status.success(), "{said}");
-    assert!(said.contains(NEED_PREPARED), "{said}");
-    assert!(!said.contains("Sign in with a Microsoft account"), "{said}");
+    assert!(said.contains(REFUSED), "{said}");
+    assert!(said.contains("horizon-launcher account sign-in"), "{said}");
+    // Nothing of the game ran, and a refusal doesn't rewrite the accounts.
     assert!(!root.join("game/sessions").exists());
-    let out = launcher(&root, &["--json", "account"]).output().unwrap();
-    assert!(out.status.success(), "{}", text(&out));
-    let accounts: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(accounts["owner"], true);
-    assert!(accounts["accounts"].as_array().unwrap().is_empty());
+    let accounts = std::fs::read_to_string(root.join("launcher/accounts.json")).unwrap();
+    assert!(accounts.contains("Builder_1"), "{accounts}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn mcp_play_requires_prepared_resources_not_a_microsoft_owner() {
+fn prepare_download_explains_the_sign_in_requirement() {
+    let root = home("prepare-download");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../research-lock.json"),
+        root.join("launcher/versions/v2026.10.27.01/research-lock.json"),
+    )
+    .unwrap();
+    let out = launcher(
+        &root,
+        &["prepare", "--download", "--version", "v2026.10.27.01"],
+    )
+    .current_dir(&root)
+    .env("HOME", &root)
+    .env("HORIZON_LAUNCHER_TRASH", root.join("trash"))
+    .env("HORIZON_LAUNCHER_CLIPBOARD", root.join("clipboard"))
+    .env("HORIZON_LAUNCHER_DESKTOP", root.join("desktop"))
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(out.stdout.is_empty(), "{}", text(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        "error: Sign in with a Microsoft account that owns Minecraft: Java Edition to download 26.3 from Mojang."
+    );
+    assert!(!root.join("launcher/minecraft").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_mcp_server_refuses_to_play_without_an_owner() {
     let root = home("mcp");
-    let game = root.join("game");
-    std::fs::create_dir_all(&game).unwrap();
-    std::fs::write(game.join("horizon-extras.txt"), "noAi:false\n").unwrap();
     let mut child = launcher(&root, &["mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -86,10 +110,9 @@ fn mcp_play_requires_prepared_resources_not_a_microsoft_owner() {
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
         .find(|v| v["id"] == 2)
-        .unwrap_or_else(|| panic!("expected a reply to play: {}", text(&out)));
+        .expect("a reply to play");
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     let said = reply["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(said.contains(NEED_PREPARED), "{said}");
-    assert!(!said.contains("Sign in with a Microsoft account"), "{said}");
+    assert!(said.contains(REFUSED), "{said}");
     let _ = std::fs::remove_dir_all(&root);
 }
