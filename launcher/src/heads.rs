@@ -170,6 +170,42 @@ fn session_skin(
     (!url.is_empty()).then_some(url)
 }
 
+/// How long Ely.by's answer for a name is trusted before it is asked again.
+const ELY_SKIN_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// The skin URL Ely.by keeps for the name (`skinsystem.ely.by`), kept beside the cached faces
+/// for [`ELY_SKIN_FOR`]. None when the name has no skin there or it can't be reached. The same
+/// source the game itself reads for an offline name's skin.
+fn ely_skin(name: &str, cache: &Path, fetch: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let key = name.to_ascii_lowercase();
+    let file = cache.join(format!("{key}-ely.skin-url"));
+    let fresh = std::fs::metadata(&file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < ELY_SKIN_FOR);
+    if fresh {
+        if let Ok(url) = std::fs::read_to_string(&file) {
+            return (!url.is_empty()).then_some(url);
+        }
+    }
+    let body = fetch(&format!("https://skinsystem.ely.by/textures/{name}"))?;
+    let answer: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    // Ely.by names its storage over plain HTTP; ask for the same picture over TLS.
+    let url = answer["SKIN"]["url"].as_str().unwrap_or_default();
+    let url = match url.strip_prefix("http://") {
+        Some(rest) => format!("https://{rest}"),
+        None => url.to_owned(),
+    };
+    if std::fs::create_dir_all(cache).is_ok() {
+        let _ = std::fs::write(&file, &url);
+    }
+    (!url.is_empty()).then_some(url)
+}
+
 fn profile_face_with(
     account: &crate::account::Account,
     cache: &Path,
@@ -178,20 +214,21 @@ fn profile_face_with(
 ) -> Option<Vec<[u8; 4]>> {
     use sha1::{Digest, Sha1};
     // An account saved without its skin (signed in before skins were kept, or its profile
-    // answered without one) asks Mojang's session server, which needs no token.
+    // answered without one) asks Mojang's session server, which needs no token, and then Ely.by,
+    // where an offline name keeps its skin.
     let url = account
         .skin
         .as_ref()
         .map(|(url, _)| url.clone())
-        .or_else(|| session_skin(&account.uuid, cache, fetch));
+        .or_else(|| session_skin(&account.uuid, cache, fetch))
+        .or_else(|| ely_skin(&account.name, cache, fetch));
     if let Some(url) = &url {
-        // Public Minecraft texture URLs only; never send credentials to a skin host.
-        let texture = url
-            .strip_prefix("https://textures.minecraft.net/texture/")
-            .or_else(|| url.strip_prefix("http://textures.minecraft.net/texture/"));
-        if texture
-            .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
+        // Public Minecraft and Ely.by texture URLs only; never send credentials to a skin host.
+        let public = url.starts_with("https://textures.minecraft.net/texture/")
+            || url.starts_with("http://textures.minecraft.net/texture/")
+            || url.starts_with("https://ely.by/storage/")
+            || url.starts_with("http://ely.by/storage/");
+        if public {
             let file = cache.join(format!("{:x}.png", Sha1::digest(url.as_bytes())));
             if let Some(face) = std::fs::read(&file)
                 .ok()
