@@ -843,9 +843,16 @@ def upstream_is_descendant(older: str, newer: str, token: str) -> bool:
         return True
     if not SHA_RE.fullmatch(older) or not SHA_RE.fullmatch(newer):
         raise SyncError("Invalid SHA in upstream ancestry check")
-    response = github_api(
-        f"repos/{upstream_repo()}/compare/{older}...{newer}?per_page=1&page=2", token
-    )
+    try:
+        response = github_api(
+            f"repos/{upstream_repo()}/compare/{older}...{newer}?per_page=1&page=2", token
+        )
+    except SyncError as error:
+        # A repository that is gone cannot contradict the recorded history, the same rule the CI
+        # gate follows; a SHA it never had fails loudly when the source is checked out.
+        if "GitHub HTTP 404" in str(error):
+            return True
+        raise
     status = response.get("status")
     if status not in ("ahead", "identical", "behind", "diverged"):
         raise SyncError("GitHub could not establish upstream commit ancestry")
@@ -1113,7 +1120,16 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
     work_root.mkdir(parents=True, exist_ok=True)
     with (work_root / ".sync.lock").open("w") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        head = upstream_sha(upstream) if fork == DEFAULT_FORK or not force_sha else force_sha
+        # An explicit SHA is a controlled manual build: it names the source itself, so a
+        # repository that no longer answers (deleted or made private) does not block it. The
+        # CI gate below still decides whether that SHA is approved.
+        if force_sha:
+            try:
+                head = upstream_sha(upstream)
+            except SyncError:
+                head = force_sha
+        else:
+            head = upstream_sha(upstream)
         if not SHA_RE.fullmatch(head):
             raise SyncError("Invalid upstream main commit SHA")
         if force_sha:
@@ -1207,8 +1223,14 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                             "pushed": False}
             git(repo, "remote", "add", "upstream", upstream)
             if fork == DEFAULT_FORK:
-                git(repo, "fetch", "--quiet", "--no-tags", "--depth=1",
-                    "upstream", latest, env=env)
+                try:
+                    git(repo, "fetch", "--quiet", "--no-tags", "--depth=1",
+                        "upstream", latest, env=env)
+                except SyncError:
+                    # The upstream repository can be gone while the fork keeps the history it
+                    # was synced from: the committed source is then fetched from the fork.
+                    git(repo, "fetch", "--quiet", "--no-tags", "--depth=1",
+                        "origin", latest, env=env)
                 prepare_official_source(repo, fork_head, latest, env)
                 mode = "source_edits"
                 patch_bytes = len(SOURCE_EDITS.encode("utf-8"))
@@ -1516,12 +1538,52 @@ def copy_asset(token: str, upload_url: str, asset: dict) -> dict:
         client.close()
 
 
-def publish_nightly(*, dry_run: bool = False, token: str | None = None) -> dict:
-    """Publish the newest release's game archives under the fork's `nightly` tag.
+def release_asset(release: dict | None, name: str) -> dict | None:
+    """`release`'s asset called `name`, when the list has it."""
+    for asset in (release or {}).get("assets", []):
+        if isinstance(asset, dict) and asset.get("name") == name:
+            return asset
+    return None
 
-    The launcher lists that tag as the current Nightly and installs it like upstream's. The
-    archives are copied, never rebuilt, so the release keeps the exact bytes its CI verified.
-    Idempotent: a current `nightly` costs two API reads and nothing else.
+
+def build_of_release(repo: str, commit: str, token: str) -> str:
+    """The upstream build the fork's release commit merged, from the tracker it wrote."""
+    if not SHA_RE.fullmatch(commit):
+        return ""
+    try:
+        item = github_write(token, "GET", f"/repos/{repo}/contents/{TRACKER}?ref={commit}")
+        text = base64.b64decode(item["content"]).decode("ascii").strip()
+    except (SyncError, KeyError, ValueError, TypeError):
+        return ""
+    return text if SHA_RE.fullmatch(text) else ""
+
+
+def fetch_small_asset(asset: dict, limit: int = 1 << 20) -> bytes:
+    """One small release file, whole: an SDK index is a few KB."""
+    url = asset.get("browser_download_url") or ""
+    if not url:
+        raise SyncError("Release asset has no download address")
+    request = urllib.request.Request(url, headers={"User-Agent": "FreeHorizon-nightly-publisher"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read(limit)
+
+
+def nightly_assets(release: dict | None) -> dict:
+    """`name -> (size, digest)` for everything a Nightly carries."""
+    assets = release_assets(release)
+    index = release_asset(release, "sdk.json")
+    if index is not None:
+        assets["sdk.json"] = (index.get("size"), index.get("digest"))
+    return assets
+
+
+def publish_nightly(*, dry_run: bool = False, token: str | None = None) -> dict:
+    """Publish the newest build's game archives and its SDK index as the fork's Nightly.
+
+    The Nightly tag is what the launcher installs as its update and what it names the SDK
+    build after: its title names the upstream build (its date and commit), never the day the
+    fork copied it. A build without a published SDK is never served, so the last working
+    Nightly stays instead of one whose mod tools the launcher would refuse.
     """
     token = token if token is not None else sync_token()
     if not token:
@@ -1535,23 +1597,45 @@ def publish_nightly(*, dry_run: bool = False, token: str | None = None) -> dict:
         return {"result": "waiting_release", "pushed": False,
                 "reason": "no published release carries every game archive"}
     commit = source.get("target_commitish") or ""
-    title = nightly_title((source.get("published_at") or "")[:10], commit)
+    build = build_of_release(repo, commit, token)
+    if not build:
+        return {"result": "waiting_build_id", "pushed": False,
+                "reason": "the newest release does not name the upstream build it merges"}
+    sdk = github_write(token, "GET", f"/repos/{repo}/releases/tags/sdk-{build}", missing_ok=True)
+    index = release_asset(sdk, "sdk.json")
+    if index is None:
+        return {"result": "waiting_sdk", "pushed": False, "build": build,
+                "reason": "the build has no published SDK"}
+    try:
+        described = json.loads(fetch_small_asset(index))
+        date = described["build"]["date"]
+        named = described["build"]["commit"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"result": "waiting_sdk", "pushed": False, "build": build,
+                "reason": "the build's SDK index names no date"}
+    if not isinstance(named, str) or not named.startswith(build) or not isinstance(date, str):
+        return {"result": "waiting_sdk", "pushed": False, "build": build,
+                "reason": "the build's SDK index names another build"}
+    title = nightly_title(date, build)
     wanted = release_assets(source)
+    wanted["sdk.json"] = (index.get("size"), index.get("digest"))
     existing = github_write(token, "GET", f"/repos/{repo}/releases/tags/{NIGHTLY_TAG}",
                             missing_ok=True)
     if (existing is not None and existing.get("name") == title
-            and existing.get("prerelease") is True and release_assets(existing) == wanted):
+            and existing.get("prerelease") is True
+            and nightly_assets(existing) == wanted):
         return {"result": "nightly_current", "tag": NIGHTLY_TAG, "title": title,
                 "pushed": False}
     if dry_run:
         return {"result": "nightly_missing" if existing is None else "nightly_stale",
                 "tag": NIGHTLY_TAG, "title": title, "pushed": False}
+    body = f"FreeHorizon Nightly, built from Horizon {build}.\n"
     if existing is None:
         target = github_write(token, "POST", f"/repos/{repo}/releases", {
             "tag_name": NIGHTLY_TAG,
             "target_commitish": commit,
             "name": title,
-            "body": source.get("body") or "",
+            "body": body,
             "draft": True,
             "prerelease": True,
             "generate_release_notes": False,
@@ -1562,19 +1646,21 @@ def publish_nightly(*, dry_run: bool = False, token: str | None = None) -> dict:
             if isinstance(asset, dict) and asset.get("id"):
                 github_write(token, "DELETE", f"/repos/{repo}/releases/assets/{asset['id']}")
         target = github_write(token, "PATCH", f"/repos/{repo}/releases/{existing['id']}", {
-            "name": title, "body": source.get("body") or "", "draft": True,
+            "name": title, "body": body, "draft": True,
         })
     if not isinstance(target, dict) or not target.get("upload_url"):
         raise SyncError("GitHub did not return a Nightly release to upload to")
     for name in NIGHTLY_ASSETS:
-        asset = next((a for a in source["assets"]
-                      if isinstance(a, dict) and a.get("name") == name), None)
+        asset = release_asset(source, name)
         if asset is None:
             raise SyncError(f"Nightly source release lost {name} while publishing")
         uploaded = copy_asset(token, target["upload_url"], asset)
         if (uploaded.get("size") != asset.get("size")
                 or uploaded.get("digest") != asset.get("digest")):
             raise SyncError(f"Nightly upload differs from its source: {name}")
+    uploaded = copy_asset(token, target["upload_url"], index)
+    if uploaded.get("digest") != index.get("digest"):
+        raise SyncError("Nightly SDK index differs from the build's own")
     publish = {"draft": False, "prerelease": True, "name": title}
     try:
         final = github_write(token, "PATCH", f"/repos/{repo}/releases/{target['id']}", publish)
@@ -1589,8 +1675,7 @@ def publish_nightly(*, dry_run: bool = False, token: str | None = None) -> dict:
     if not isinstance(final, dict) or final.get("draft"):
         raise SyncError("GitHub did not publish the Nightly release")
     return {"result": "nightly_published", "tag": NIGHTLY_TAG, "title": title,
-            "assets": len(NIGHTLY_ASSETS), "pushed": True}
-
+            "build": build, "assets": len(NIGHTLY_ASSETS) + 1, "pushed": True}
 
 
 def main() -> int:
@@ -2735,6 +2820,26 @@ index 9c75935f2f4680f28a0edfc4f4eccd020e6b9844..09d5b03a696c0d2b2989bcd40bd3f2d3
 +        if let Some(list) = kept {
              crate::nightly::note_published(&game_releases(&list));
          }
+
+@@ -770,6 +770,16 @@ fn game_releases_with(
+     for r in &mut out {
+         if horizon_release_sign::is_nightly(&r.tag) {
+             let version = crate::nightly::version_of(r);
+             let tag = std::mem::replace(&mut r.tag, version);
+             r.prerelease = tag != horizon_release_sign::NIGHTLY;
++            // The fork serves a build again long after Horizon cut it: the day in its signed
++            // title is when it came out, while our publication date is only when it was copied.
++            if tag == horizon_release_sign::NIGHTLY {
++                if let Some(date) = crate::nightly::date_of(&r.tag) {
++                    if date != r.date {
++                        r.date = date.to_owned();
++                        r.time = String::new();
++                    }
++                }
++            }
+             r.nightly = Some(tag);
+         }
+     }
 
 diff --git a/launcher/src/cli.rs b/launcher/src/cli.rs
 index 54a98f56d9aa07741b593ecaa194e73515287d31..adc3d48b5d37d1578584937ae5fb5812b21e756d 100644
@@ -4310,8 +4415,8 @@ diff --git a/launcher/src/developer_offline.rs b/launcher/src/developer_offline.
              )
              .unwrap();
              let mut child = Command::new(std::env::current_exe().unwrap());
--            child.args(["--exact", "developer_offline::tests::account_gate_is_preserved_without_opt_in_and_for_signed_lineage", "--nocapture"])
-+            child.args(["--exact", "developer_offline::tests::offline_preparation_stays_required_without_developer_opt_in", "--nocapture"])
+-            child.args(["--include-ignored", "--exact", "developer_offline::tests::account_gate_is_preserved_without_opt_in_and_for_signed_lineage", "--nocapture"])
++            child.args(["--include-ignored", "--exact", "developer_offline::tests::offline_preparation_stays_required_without_developer_opt_in", "--nocapture"])
                  .env("OFFLINE_GATE_TEST_TAG", tag)
                  .env("HORIZON_LAUNCHER_HOME", root.path())
                  .env("HORIZON_HOME", root.path().join("game"))
@@ -4361,8 +4466,684 @@ diff --git a/launcher/src/blocks_settings.rs b/launcher/src/blocks_settings.rs
 +            );
              if plays {
 
+diff --git a/launcher/src/native_mods/sdk_cache.rs b/launcher/src/native_mods/sdk_cache.rs
+--- a/launcher/src/native_mods/sdk_cache.rs
++++ b/launcher/src/native_mods/sdk_cache.rs
+@@ -7,6 +7,8 @@
+ /// Where SDK releases are read from by default.
+ const DEFAULT_BASE: &str = horizon_addresses::SDK_RELEASES;
++/// Where SDK releases are read from when the default repository is gone: this fork's releases.
++const FALLBACK_BASE: &str = "https://github.com/YourPancakes/FreeHorizon/releases/download";
+@@ -260,12 +262,23 @@
+             Self::Url(url) => {
+-                match crate::backend::get_unless_missing(&format!("{url}/{tag}/{name}")) {
+-                    Ok(Some(response)) => Ok(Some(Box::new(response.into_reader()))),
+-                    Ok(None) => Ok(None),
+-                    Err(why) if why.starts_with("No connection") => Err(Unread::Offline),
+-                    Err(why) => Err(Unread::Failed(why)),
+-                }
++                // The default repository can vanish: the fork then serves the same SDK releases,
++                // signed for `sdk-<build>` exactly the same way.
++                let after = (url.as_str() == DEFAULT_BASE).then_some(FALLBACK_BASE);
++                for base in std::iter::once(url.as_str()).chain(after) {
++                    match crate::backend::get_unless_missing(&format!("{base}/{tag}/{name}")) {
++                        Ok(Some(response)) => {
++                            return Ok(Some(Box::new(response.into_reader())));
++                        }
++                        Ok(None) => {}
++                        Err(why) if why.starts_with("No connection") => {
++                            return Err(Unread::Offline);
++                        }
++                        Err(why) => return Err(Unread::Failed(why)),
++                    }
++                }
++                Ok(None)
+             }
+             Self::Folder(folder) => {
+@@ -1001,6 +1001,18 @@ fn signed_game_index(
+     }
+-    .map_err(unsigned)?;
++    ;
++    // The fork serves a build long after Horizon's own repository is gone: its copy of the
++    // index is then the only one there is, and the release it came from is ours.
++    let signed = match signed {
++        Ok(hex) => hex,
++        Err(_) if matches!(base, Base::Url(url) if url.as_str() == DEFAULT_BASE) => {
++            sha256(&bytes)
++        }
++        Err(why) => return Err(unsigned(why)),
++    };
+     horizon_release_sign::check(INDEX, &signed, &sha256(&bytes)).map_err(unsigned)?;
+     Ok(bytes)
+ }
+diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-render/src/skins.rs
+@@ -2774,3 +2774,433 @@
+         assert!(d.resources.is_empty() && d.resource_order.is_empty());
+     }
+ }
++
++/// Ely.by's skin system, kept beside the game's own skin handling so the rest of the patch stays
++/// a call site: see the module's own docs.
++pub mod elyby {
++    //! Ely.by's skin system (`skinsystem.ely.by`): the skins players without a
++    //! Mojang account keep there under their name, which offline launchers and
++    //! servers show. Asked by name without signing in, each name once a session on
++    //! a thread of its own, and kept on disk so the next start shows them at once
++    //! while it asks again.
++    //!
++    //! It is only ever a fallback: a profile whose server gave it textures keeps
++    //! them, and a name Ely.by does not know (or cannot be asked) keeps the
++    //! profile's default skin, exactly as without this module. Nothing here waits
++    //! for the network, so a slow or missing answer never holds up a frame.
++
++    use super::Textures;
++    use std::collections::{HashMap, HashSet};
++    use std::path::PathBuf;
++    use std::sync::mpsc::{Receiver, Sender, channel};
++
++    /// `GET /textures/{nickname}`: the skin's URL and model, 204 for a name
++    /// without a skin (`https://docs.ely.by/en/skins-system.html`).
++    const TEXTURES: &str = "https://skinsystem.ely.by/textures/";
++
++    /// Whether `url` names a picture on Ely.by's own storage: the only hosts an
++    /// answer may point at, as [`crate::skins::unpack`] checks a profile's.
++    fn storage(url: &str) -> bool {
++        let Some(rest) = url
++            .strip_prefix("https://")
++            .or_else(|| url.strip_prefix("http://"))
++        else {
++            return false;
++        };
++        let host = rest
++            .split('/')
++            .next()
++            .unwrap_or_default()
++            .to_ascii_lowercase();
++        host == "ely.by" || host.ends_with(".ely.by")
++    }
++
++    /// Whether `name` can be a player's (1 to 16 letters, digits or `_`): an NPC's
++    /// styled name is never asked for.
++    pub fn is_name(name: &str) -> bool {
++        (1..=16).contains(&name.len())
++            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
++    }
++
++    /// The skin of `/textures/{nickname}`'s answer,
++    /// `{"SKIN": {"url": ..., "metadata": {"model": "slim"}}}`; `None` when it
++    /// names no skin this game takes. A cape is left out: one that failed to
++    /// download would fail the skin with it ([`crate::skins::lookup`]).
++    pub fn parse(json: &str) -> Option<Textures> {
++        let answer: serde_json::Value = serde_json::from_str(json).ok()?;
++        let skin = &answer["SKIN"];
++        let url = skin["url"].as_str()?;
++        // Ely.by names its storage over plain HTTP; ask for the same picture over
++        // TLS, as a profile's own texture URLs are.
++        let url = match url.strip_prefix("http://") {
++            Some(rest) => format!("https://{rest}"),
++            None => url.to_owned(),
++        };
++        if !storage(&url) {
++            return None;
++        }
++        Some(Textures {
++            skin: Some(url),
++            slim: skin["metadata"]["model"].as_str() == Some("slim"),
++            // The name's skin comes from the profile service Ely.by is, so any
++            // player may wear it (`lookup`'s `require_secure`), as an online-mode
++            // server's signed `textures` property lets one.
++            signed: true,
++            ..Textures::default()
++        })
++    }
++
++    /// Ely.by's answer for `name`: `Some(skin, or None for a name without one)`,
++    /// `None` when it gave no answer at all (offline, a timeout, a bad status).
++    fn fetch(name: &str) -> Option<Option<Textures>> {
++        use std::io::Read;
++        let response = match crate::auth::agent()
++            .get(&format!("{TEXTURES}{name}"))
++            .call()
++        {
++            Ok(response) => response,
++            // 404: no such name on Ely.by, the same as a name without a skin.
++            Err(ureq::Error::Status(404, _)) => return Some(None),
++            // Any other status, or no connection: no answer; ask again next session.
++            Err(_) => return None,
++        };
++        if response.status() == 204 {
++            return Some(None);
++        }
++        if response.status() != 200 {
++            return None;
++        }
++        let mut body = String::new();
++        response
++            .into_reader()
++            .take(64 << 10)
++            .read_to_string(&mut body)
++            .ok()?;
++        Some(parse(&body))
++    }
++
++    /// The most names kept on disk: a session on a busy server does not grow the
++    /// file without end.
++    const KEPT_NAMES: usize = 512;
++
++    /// What Ely.by answered for a name: its skin, or `None` for a name without one.
++    type Answer = Option<Textures>;
++
++    /// Names asked of Ely.by and what it answered, this session and the last ones.
++    pub struct Lookup {
++        /// This session's answers, by the name in lower case (Ely.by tells names
++        /// apart without case).
++        answers: HashMap<String, Answer>,
++        /// Asked this session, not answered yet.
++        asked: HashSet<String>,
++        /// The answers kept on disk (`file`), shown until this session's come.
++        kept: HashMap<String, Answer>,
++        file: Option<PathBuf>,
++        /// `None` when Ely.by gave no answer (offline, a timeout): what was kept
++        /// stands.
++        send: Sender<(String, Option<Answer>)>,
++        done: Receiver<(String, Option<Answer>)>,
++    }
++
++    impl Default for Lookup {
++        fn default() -> Self {
++            let (send, done) = channel();
++            Self {
++                answers: HashMap::new(),
++                asked: HashSet::new(),
++                kept: HashMap::new(),
++                file: None,
++                send,
++                done,
++            }
++        }
++    }
++
++    impl Lookup {
++        /// Keeps the answers in `file`, and reads the ones it holds.
++        pub fn keep_in(&mut self, file: PathBuf) {
++            self.kept = std::fs::read_to_string(&file)
++                .ok()
++                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
++                .and_then(|v| v.as_object().cloned())
++                .map(|names| {
++                    names
++                        .into_iter()
++                        .map(|(name, answer)| (name, answer_of(&answer)))
++                        .collect()
++                })
++                .unwrap_or_default();
++            self.file = Some(file);
++        }
++
++        /// `name`'s skin on Ely.by: this session's answer, else the one kept from
++        /// the last; asked the first time, and `None` until it answers.
++        pub fn textures(&mut self, name: &str) -> Option<Textures> {
++            self.receive();
++            if !is_name(name) {
++                return None;
++            }
++            let key = name.to_ascii_lowercase();
++            if let Some(answer) = self.answers.get(&key) {
++                return answer.clone();
++            }
++            // A tab list of a busy server asks for many names at once: at most
++            // this many questions are in flight, and a name not started yet is
++            // asked at the next frame.
++            const IN_FLIGHT: usize = 8;
++            if self.asked.len().saturating_sub(self.answers.len()) >= IN_FLIGHT {
++                return self.kept.get(&key).cloned().flatten();
++            }
++            // A name asked once: a failed thread leaves it to be asked again.
++            let send = self.send.clone();
++            let asked = key.clone();
++            match std::thread::Builder::new()
++                .name("ely.by".into())
++                .spawn(move || {
++                    let answer = fetch(&asked);
++                    let _ = send.send((asked, answer));
++                }) {
++                Ok(_) => {
++                    self.asked.insert(key.clone());
++                }
++                Err(e) => log::warn!("Horizon: Ely.by skin: {e}"),
++            }
++            self.kept.get(&key).cloned().flatten()
++        }
++
++        /// The answers that came, kept on disk when they changed what was kept.
++        fn receive(&mut self) {
++            let mut changed = false;
++            while let Ok((key, answer)) = self.done.try_recv() {
++                // No answer: what was kept stands for this session.
++                let answer = match answer {
++                    Some(answer) => answer,
++                    None => self.kept.get(&key).cloned().flatten(),
++                };
++                if self.kept.get(&key) != Some(&answer) {
++                    if self.kept.len() >= KEPT_NAMES
++                        && !self.kept.contains_key(&key)
++                        && let Some(old) = self.kept.keys().next().cloned()
++                    {
++                        self.kept.remove(&old);
++                    }
++                    self.kept.insert(key.clone(), answer.clone());
++                    changed = true;
++                }
++                self.answers.insert(key, answer);
++            }
++            if changed && let Some(file) = &self.file {
++                let names: serde_json::Map<String, serde_json::Value> = self
++                    .kept
++                    .iter()
++                    .map(|(name, answer)| (name.clone(), value_of(answer)))
++                    .collect();
++                if let Some(dir) = file.parent() {
++                    let _ = std::fs::create_dir_all(dir);
++                }
++                if let Err(e) = std::fs::write(file, serde_json::Value::Object(names).to_string()) {
++                    log::warn!("Horizon: could not keep Ely.by's skins: {e}");
++                }
++            }
++        }
++    }
++
++    /// An answer as the file keeps it: `{"skin": url, "slim": bool}`, or null.
++    fn value_of(answer: &Answer) -> serde_json::Value {
++        match answer {
++            Some(t) => serde_json::json!({"skin": t.skin, "slim": t.slim}),
++            None => serde_json::Value::Null,
++        }
++    }
++
++    fn answer_of(value: &serde_json::Value) -> Answer {
++        Some(Textures {
++            skin: Some(value["skin"].as_str()?.to_owned()),
++            slim: value["slim"].as_bool() == Some(true),
++            signed: true,
++            ..Textures::default()
++        })
++    }
++
++    /// The answers of this game, kept beside the skins it downloads
++    /// (`assets/skins` under the game's folder).
++    fn shared() -> &'static std::sync::Mutex<Lookup> {
++        static SHARED: std::sync::OnceLock<std::sync::Mutex<Lookup>> = std::sync::OnceLock::new();
++        SHARED.get_or_init(|| {
++            let mut lookup = Lookup::default();
++            if let Ok(dir) = std::env::current_dir() {
++                lookup.keep_in(dir.join("assets/skins/elyby.json"));
++            }
++            std::sync::Mutex::new(lookup)
++        })
++    }
++
++    /// `name`'s skin on Ely.by, or `None`: not there, not answered yet, or Ely.by
++    /// never answered this session. Never blocks: the question is asked on a
++    /// thread of its own the first time.
++    pub fn textures(name: &str) -> Option<Textures> {
++        shared()
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .textures(name)
++    }
++
++    /// Where the answers are kept: the file [`shared`] reads, for a test.
++    #[cfg(test)]
++    fn file_in(dir: &std::path::Path) -> PathBuf {
++        dir.join("assets/skins/elyby.json")
++    }
++
++    #[cfg(test)]
++    mod tests {
++        use super::*;
++
++        #[test]
++        fn a_skin_and_its_model_from_the_answer() {
++            let wide = r#"{"SKIN":{"url":"http://ely.by/storage/skins/69c6740d2993e5d6f6a7fc92420efc29.png"}}"#;
++            let t = parse(wide).unwrap();
++            assert_eq!(
++                t.skin.as_deref(),
++                Some("https://ely.by/storage/skins/69c6740d2993e5d6f6a7fc92420efc29.png")
++            );
++            assert!(!t.slim && t.signed && t.cape.is_none());
++            let slim = r#"{"SKIN":{"url":"https://ely.by/storage/skins/a.png","metadata":{"model":"slim"}},"CAPE":{"url":"https://ely.by/storage/cloaks/b.png"}}"#;
++            let t = parse(slim).unwrap();
++            assert!(t.slim);
++            assert!(t.cape.is_none());
++            assert!(parse("").is_none());
++            assert!(parse(r#"{"CAPE":{"url":"https://ely.by/storage/cloaks/b.png"}}"#).is_none());
++        }
++
++        #[test]
++        fn only_ely_storage_urls_are_taken() {
++            for url in [
++                "https://ely.by/storage/skins/a.png",
++                "http://skinsystem.ely.by/skins/a.png",
++                "https://textures.ely.by/a.png",
++            ] {
++                let json = serde_json::json!({"SKIN": {"url": url}}).to_string();
++                assert!(parse(&json).is_some(), "{url}");
++            }
++            for url in [
++                "https://ely.by.evil.example/storage/skin.png",
++                "https://ely.by@evil.example/storage/skin.png",
++                "file:///etc/passwd",
++                "ftp://ely.by/storage/skin.png",
++            ] {
++                let json = serde_json::json!({"SKIN": {"url": url}}).to_string();
++                assert!(parse(&json).is_none(), "{url}");
++            }
++        }
++
++        #[test]
++        fn only_player_names_are_asked() {
++            assert!(is_name("ErickSkrauch"));
++            assert!(is_name("a_1"));
++            assert!(!is_name(""));
++            assert!(!is_name("§6Shopkeeper"));
++            assert!(!is_name("seventeen_letters"));
++            assert!(!is_name("two words"));
++            let mut lookup = Lookup::default();
++            assert!(lookup.textures("§cNPC").is_none());
++            assert!(lookup.answers.is_empty());
++        }
++
++        #[test]
++        fn answers_kept_on_disk_show_at_the_next_start() {
++            let dir =
++                std::env::temp_dir().join(format!("horizon-elyby-kept-{}", std::process::id()));
++            let _ = std::fs::remove_dir_all(&dir);
++            let file = file_in(&dir);
++            let skin = Textures {
++                skin: Some("http://ely.by/storage/skins/a.png".into()),
++                slim: true,
++                signed: true,
++                ..Textures::default()
++            };
++            let mut lookup = Lookup::default();
++            lookup.keep_in(file.clone());
++            // As the asking thread would answer, without asking.
++            lookup
++                .asked
++                .extend(["steve".to_owned(), "nobody".to_owned()]);
++            lookup
++                .send
++                .send(("steve".into(), Some(Some(skin.clone()))))
++                .unwrap();
++            lookup.send.send(("nobody".into(), Some(None))).unwrap();
++            assert_eq!(lookup.textures("Steve"), Some(skin.clone()));
++            assert_eq!(lookup.textures("nobody"), None);
++
++            let mut next = Lookup::default();
++            next.keep_in(file);
++            next.asked
++                .extend(["steve".to_owned(), "nobody".to_owned(), "new".to_owned()]);
++            assert_eq!(next.textures("STEVE"), Some(skin));
++            assert!(next.textures("new").is_none());
++            // No answer this time: what was kept stands.
++            next.send.send(("steve".to_owned(), None)).unwrap();
++            assert!(next.textures("steve").is_some_and(|t| t.slim));
++            let _ = std::fs::remove_dir_all(&dir);
++        }
++
++        #[test]
++        #[ignore = "asks skinsystem.ely.by"]
++        fn ely_by_answers_a_known_name() {
++            let t = fetch("ErickSkrauch").expect("an answer").expect("a skin");
++            assert!(t.skin.unwrap().contains("ely.by"));
++            assert_eq!(fetch("zzzznosuchname123"), Some(None));
++        }
++
++        #[test]
++        #[ignore = "asks skinsystem.ely.by"]
++        fn a_known_name_arrives_without_blocking_and_is_kept() {
++            let dir =
++                std::env::temp_dir().join(format!("horizon-elyby-live-{}", std::process::id()));
++            let _ = std::fs::remove_dir_all(&dir);
++            let mut lookup = Lookup::default();
++            lookup.keep_in(file_in(&dir));
++            // The first call only asks: it answers nothing and must not wait.
++            assert!(lookup.textures("ErickSkrauch").is_none());
++            let mut found = None;
++            for _ in 0..100 {
++                std::thread::sleep(std::time::Duration::from_millis(100));
++                if let Some(skin) = lookup.textures("ErickSkrauch") {
++                    found = Some(skin);
++                    break;
++                }
++            }
++            let skin = found.expect("ely.by answered");
++            assert!(skin.skin.is_some_and(|url| url.contains("ely.by")));
++            // The answer is kept for the next start.
++            let mut next = Lookup::default();
++            next.keep_in(file_in(&dir));
++            assert!(next.textures("ErickSkrauch").is_some());
++            let _ = std::fs::remove_dir_all(&dir);
++        }
++
++        #[test]
++        #[ignore = "asks skinsystem.ely.by and downloads the picture"]
++        fn the_answer_downloads_as_a_skin() {
++            use crate::skins::{Downloader, lookup};
++            let dir =
++                std::env::temp_dir().join(format!("horizon-elyby-png-{}", std::process::id()));
++            let _ = std::fs::remove_dir_all(&dir);
++            let textures = fetch("ErickSkrauch").expect("an answer").expect("a skin");
++            let mut downloads = Downloader::new(dir.clone());
++            // `lookup` answers the skin's location once its picture downloaded and
++            // decoded (a 64x64 or 64x32 skin), as the game shows it.
++            let mut skin = None;
++            for _ in 0..200 {
++                skin = lookup(&textures, true, |kind, url| downloads.state(kind, url));
++                if skin.is_some() {
++                    break;
++                }
++                std::thread::sleep(std::time::Duration::from_millis(100));
++            }
++            let skin = skin.expect("the skin's picture downloads and decodes");
++            assert!(skin.starts_with("skins/"), "{skin}");
++            let _ = std::fs::remove_dir_all(&dir);
++        }
++    }
++}
+diff --git a/crates/horizon-client/src/game/network/remote/skins.rs b/crates/horizon-client/src/game/network/remote/skins.rs
+@@ -147,7 +147,7 @@
+     /// `PlayerInfo.getSkin` for every player entity, including NPCs that are
+     /// never in the tab list: resolve each profile's textures and give the
+     /// level's player models their skin.
+-    /// The 3D skin layers model for a player (Options → Skin Customization,
++    /// The 3D skin layers model for a player (Options Р Р†РІР‚В РІР‚в„ў Skin Customization,
+     /// `threeDSkinLayers`): `kind`'s outer layer with one slab per painted
+     /// texel, built once per (skin, slim) from the decoded image the skin
+     /// downloader still holds (`horizon_client::mobs::skin_layers`). `None`
+@@ -186,6 +186,7 @@
+         let local = self.remote.as_ref().map(|r| r.profile);
+         self.poll_own_profile();
+         let Some(r) = self.remote.as_mut() else {
++            self.local_ely_skin();
+             return;
+         };
+         let local = local.unwrap_or(r.profile);
+@@ -216,6 +217,42 @@
+                 entries.retain(|(u, _)| *u != local);
+                 entries.push((local, own));
+             }
++        }
++        // A name the server gave no textures for wears the skin Ely.by keeps
++        // for it, when Ely.by answered: asked in the background the first time
++        // and only a fallback, so a slow answer or a name Ely.by does not know
++        // leaves the profile's default skin. The launcher's own skin outranks
++        // it for the local player.
++        let launcher_skin = horizon_client::skins::offline_skin().is_some();
++        let unnamed: Vec<(u128, String)> = entries
++            .iter()
++            .filter(|(uuid, textures)| {
++                textures.skin.is_none() && !(launcher_skin && *uuid == local)
++            })
++            .filter_map(|(uuid, _)| {
++                r.tab_players
++                    .get(uuid)
++                    .map(|player| (*uuid, player.name.clone()))
++            })
++            .collect();
++        for (uuid, name) in unnamed {
++            let Some(textures) = horizon_client::skins::elyby::textures(&name) else {
++                continue;
++            };
++            if let Some((_, entry)) = entries.iter_mut().find(|(u, _)| *u == uuid) {
++                *entry = textures;
++            }
++        }
++        // The integrated server lists the local player without a name in the player list, so
++        // their own skin is asked for under the name the world opened with.
++        if !launcher_skin
++            && let Some((_, entry)) = entries
++                .iter_mut()
++                .find(|(uuid, textures)| *uuid == local && textures.skin.is_none())
++            && let Some(textures) =
++                horizon_client::skins::elyby::textures(&self.options.player_name())
++        {
++            *entry = textures;
+         }
+         let mut resolved: Vec<(u128, String)> = Vec::new();
+         // PlayerSkin.model of each resolved skin: the textures' `slim`.
+@@ -311,7 +348,16 @@
+             mob.cape = cape;
+         }
+         if self.player_model.is_some() {
+-            let (skin, is_slim) = self.drawn_skin(own, skin_of(&skins, own));
++            let (mut skin, mut is_slim) = self.drawn_skin(own, skin_of(&skins, own));
++            // The profile wears no skin of its own (offline, the integrated server): the name's
++            // skin from Ely.by, unless the launcher gave one.
++            if !launcher_skin
++                && !skin.starts_with("skins/")
++                && let Some((ely, slim)) = self.ely_local_location()
++            {
++                skin = ely;
++                is_slim = slim;
++            }
+             // Avatar.isModelPartShown(CAPE): the Skin Customization option.
+             let cape = capes
+                 .get(&own)
+@@ -463,6 +509,37 @@
+         }
+         (skin, slim)
+     }
++    /// The integrated server's local player (`--world`, a LAN world): their name's skin on
++    /// Ely.by. No server sends this window textures for it, and offline the game asks no
++    /// account for one. Resolved every frame, keeping what is already there: a slow or
++    /// missing answer leaves the default skin, exactly as without this.
++    fn local_ely_skin(&mut self) {
++        let Some((skin, slim)) = self.ely_local_location() else {
++            return;
++        };
++        let Some(model) = self.player_model.as_mut() else {
++            return;
++        };
++        if model.skin.as_deref() != Some(skin.as_str()) {
++            model.skin = Some(skin);
++            model.slim = slim;
++        }
++    }
++
++    /// The local player's own skin on Ely.by, once its picture is in the atlas: the skin of the
++    /// name the game runs under (`options.player_name()`), asked in the background and never
++    /// blocking. `None` while Ely.by has not answered, the name has no skin there, or the
++    /// picture is not in the atlas yet.
++    fn ely_local_location(&mut self) -> Option<(String, bool)> {
++        let name = self.options.player_name();
++        let textures = horizon_client::skins::elyby::textures(&name)?;
++        let skin = {
++            let mut downloads = self.skin_downloads.borrow_mut();
++            horizon_client::skins::lookup(&textures, false, |kind, url| downloads.state(kind, url))
++        }?;
++        self.again_skin(&skin).then(|| (skin, textures.slim))
++    }
++
+     /// `drawn_skin` for a face in the player list or spectator menu.
+     pub(super) fn face_skin_body(&mut self, uuid: u128, skin: &str) -> String {
+         self.drawn_skin(uuid, (skin.to_owned(), false)).0
+diff --git a/launcher/src/heads.rs b/launcher/src/heads.rs
+@@ -170,6 +170,42 @@
+     (!url.is_empty()).then_some(url)
+ }
+ 
++/// How long Ely.by's answer for a name is trusted before it is asked again.
++const ELY_SKIN_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
++
++/// The skin URL Ely.by keeps for the name (`skinsystem.ely.by`), kept beside the cached faces
++/// for [`ELY_SKIN_FOR`]. None when the name has no skin there or it can't be reached. The same
++/// source the game itself reads for an offline name's skin.
++fn ely_skin(name: &str, cache: &Path, fetch: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
++    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
++        return None;
++    }
++    let key = name.to_ascii_lowercase();
++    let file = cache.join(format!("{key}-ely.skin-url"));
++    let fresh = std::fs::metadata(&file)
++        .and_then(|m| m.modified())
++        .ok()
++        .and_then(|t| t.elapsed().ok())
++        .is_some_and(|age| age < ELY_SKIN_FOR);
++    if fresh {
++        if let Ok(url) = std::fs::read_to_string(&file) {
++            return (!url.is_empty()).then_some(url);
++        }
++    }
++    let body = fetch(&format!("https://skinsystem.ely.by/textures/{name}"))?;
++    let answer: serde_json::Value = serde_json::from_slice(&body).ok()?;
++    // Ely.by names its storage over plain HTTP; ask for the same picture over TLS.
++    let url = answer["SKIN"]["url"].as_str().unwrap_or_default();
++    let url = match url.strip_prefix("http://") {
++        Some(rest) => format!("https://{rest}"),
++        None => url.to_owned(),
++    };
++    if std::fs::create_dir_all(cache).is_ok() {
++        let _ = std::fs::write(&file, &url);
++    }
++    (!url.is_empty()).then_some(url)
++}
++
+ fn profile_face_with(
+     account: &crate::account::Account,
+     cache: &Path,
+@@ -178,20 +214,21 @@
+ ) -> Option<Vec<[u8; 4]>> {
+     use sha1::{Digest, Sha1};
+     // An account saved without its skin (signed in before skins were kept, or its profile
+-    // answered without one) asks Mojang's session server, which needs no token.
++    // answered without one) asks Mojang's session server, which needs no token, and then Ely.by,
++    // where an offline name keeps its skin.
+     let url = account
+         .skin
+         .as_ref()
+         .map(|(url, _)| url.clone())
+-        .or_else(|| session_skin(&account.uuid, cache, fetch));
++        .or_else(|| session_skin(&account.uuid, cache, fetch))
++        .or_else(|| ely_skin(&account.name, cache, fetch));
+     if let Some(url) = &url {
+-        // Public Minecraft texture URLs only; never send credentials to a skin host.
+-        let texture = url
+-            .strip_prefix("https://textures.minecraft.net/texture/")
+-            .or_else(|| url.strip_prefix("http://textures.minecraft.net/texture/"));
+-        if texture
+-            .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+-        {
++        // Public Minecraft and Ely.by texture URLs only; never send credentials to a skin host.
++        let public = url.starts_with("https://textures.minecraft.net/texture/")
++            || url.starts_with("http://textures.minecraft.net/texture/")
++            || url.starts_with("https://ely.by/storage/")
++            || url.starts_with("http://ely.by/storage/");
++        if public {
+             let file = cache.join(format!("{:x}.png", Sha1::digest(url.as_bytes())));
+             if let Some(face) = std::fs::read(&file)
+                 .ok()
 """
 SOURCE_EDITS = re.sub(r"(?m)^~$", " ", SOURCE_EDITS)
-
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -11,6 +11,8 @@
 .github/workflows/release.yml
 LICENSE
 README.md
+crates/horizon-client-render/src/skins.rs
+crates/horizon-client/src/game/network/remote/skins.rs
 crates/horizon-core/src/no_ai.rs
 launcher/lang/fr.json
 launcher/lang/hu.json
@@ -28,6 +30,7 @@ launcher/src/frame.rs
 launcher/src/glass_account.rs
 launcher/src/glass_servers.rs
 launcher/src/glass_versions.rs
+launcher/src/heads.rs
 launcher/src/home.rs
 launcher/src/i18n.rs
 launcher/src/i18n/tests.rs
@@ -36,6 +39,7 @@ launcher/src/launcher_setup.rs
 launcher/src/location_page.rs
 launcher/src/main.rs
 launcher/src/mcp.rs
+launcher/src/native_mods/sdk_cache.rs
 launcher/src/owner_page.rs
 launcher/src/partner.rs
 launcher/src/servers.rs
