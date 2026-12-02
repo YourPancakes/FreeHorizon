@@ -147,7 +147,7 @@ impl Game<'_> {
     /// `PlayerInfo.getSkin` for every player entity, including NPCs that are
     /// never in the tab list: resolve each profile's textures and give the
     /// level's player models their skin.
-    /// The 3D skin layers model for a player (Options → Skin Customization,
+    /// The 3D skin layers model for a player (Options Р Р†РІР‚В РІР‚в„ў Skin Customization,
     /// `threeDSkinLayers`): `kind`'s outer layer with one slab per painted
     /// texel, built once per (skin, slim) from the decoded image the skin
     /// downloader still holds (`horizon_client::mobs::skin_layers`). `None`
@@ -186,6 +186,7 @@ impl Game<'_> {
         let local = self.remote.as_ref().map(|r| r.profile);
         self.poll_own_profile();
         let Some(r) = self.remote.as_mut() else {
+            self.local_ely_skin();
             return;
         };
         let local = local.unwrap_or(r.profile);
@@ -216,6 +217,42 @@ impl Game<'_> {
                 entries.retain(|(u, _)| *u != local);
                 entries.push((local, own));
             }
+        }
+        // A name the server gave no textures for wears the skin Ely.by keeps
+        // for it, when Ely.by answered: asked in the background the first time
+        // and only a fallback, so a slow answer or a name Ely.by does not know
+        // leaves the profile's default skin. The launcher's own skin outranks
+        // it for the local player.
+        let launcher_skin = horizon_client::skins::offline_skin().is_some();
+        let unnamed: Vec<(u128, String)> = entries
+            .iter()
+            .filter(|(uuid, textures)| {
+                textures.skin.is_none() && !(launcher_skin && *uuid == local)
+            })
+            .filter_map(|(uuid, _)| {
+                r.tab_players
+                    .get(uuid)
+                    .map(|player| (*uuid, player.name.clone()))
+            })
+            .collect();
+        for (uuid, name) in unnamed {
+            let Some(textures) = horizon_client::skins::elyby::textures(&name) else {
+                continue;
+            };
+            if let Some((_, entry)) = entries.iter_mut().find(|(u, _)| *u == uuid) {
+                *entry = textures;
+            }
+        }
+        // The integrated server lists the local player without a name in the player list, so
+        // their own skin is asked for under the name the world opened with.
+        if !launcher_skin
+            && let Some((_, entry)) = entries
+                .iter_mut()
+                .find(|(uuid, textures)| *uuid == local && textures.skin.is_none())
+            && let Some(textures) =
+                horizon_client::skins::elyby::textures(&self.options.player_name())
+        {
+            *entry = textures;
         }
         let mut resolved: Vec<(u128, String)> = Vec::new();
         // PlayerSkin.model of each resolved skin: the textures' `slim`.
@@ -311,7 +348,16 @@ impl Game<'_> {
             mob.cape = cape;
         }
         if self.player_model.is_some() {
-            let (skin, is_slim) = self.drawn_skin(own, skin_of(&skins, own));
+            let (mut skin, mut is_slim) = self.drawn_skin(own, skin_of(&skins, own));
+            // The profile wears no skin of its own (offline, the integrated server): the name's
+            // skin from Ely.by, unless the launcher gave one.
+            if !launcher_skin
+                && !skin.starts_with("skins/")
+                && let Some((ely, slim)) = self.ely_local_location()
+            {
+                skin = ely;
+                is_slim = slim;
+            }
             // Avatar.isModelPartShown(CAPE): the Skin Customization option.
             let cape = capes
                 .get(&own)
@@ -463,6 +509,37 @@ impl Game<'_> {
         }
         (skin, slim)
     }
+    /// The integrated server's local player (`--world`, a LAN world): their name's skin on
+    /// Ely.by. No server sends this window textures for it, and offline the game asks no
+    /// account for one. Resolved every frame, keeping what is already there: a slow or
+    /// missing answer leaves the default skin, exactly as without this.
+    fn local_ely_skin(&mut self) {
+        let Some((skin, slim)) = self.ely_local_location() else {
+            return;
+        };
+        let Some(model) = self.player_model.as_mut() else {
+            return;
+        };
+        if model.skin.as_deref() != Some(skin.as_str()) {
+            model.skin = Some(skin);
+            model.slim = slim;
+        }
+    }
+
+    /// The local player's own skin on Ely.by, once its picture is in the atlas: the skin of the
+    /// name the game runs under (`options.player_name()`), asked in the background and never
+    /// blocking. `None` while Ely.by has not answered, the name has no skin there, or the
+    /// picture is not in the atlas yet.
+    fn ely_local_location(&mut self) -> Option<(String, bool)> {
+        let name = self.options.player_name();
+        let textures = horizon_client::skins::elyby::textures(&name)?;
+        let skin = {
+            let mut downloads = self.skin_downloads.borrow_mut();
+            horizon_client::skins::lookup(&textures, false, |kind, url| downloads.state(kind, url))
+        }?;
+        self.again_skin(&skin).then(|| (skin, textures.slim))
+    }
+
     /// `drawn_skin` for a face in the player list or spectator menu.
     pub(super) fn face_skin_body(&mut self, uuid: u128, skin: &str) -> String {
         self.drawn_skin(uuid, (skin.to_owned(), false)).0

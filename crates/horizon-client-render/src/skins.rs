@@ -2774,3 +2774,433 @@ mod download_bound_tests {
         assert!(d.resources.is_empty() && d.resource_order.is_empty());
     }
 }
+
+/// Ely.by's skin system, kept beside the game's own skin handling so the rest of the patch stays
+/// a call site: see the module's own docs.
+pub mod elyby {
+    //! Ely.by's skin system (`skinsystem.ely.by`): the skins players without a
+    //! Mojang account keep there under their name, which offline launchers and
+    //! servers show. Asked by name without signing in, each name once a session on
+    //! a thread of its own, and kept on disk so the next start shows them at once
+    //! while it asks again.
+    //!
+    //! It is only ever a fallback: a profile whose server gave it textures keeps
+    //! them, and a name Ely.by does not know (or cannot be asked) keeps the
+    //! profile's default skin, exactly as without this module. Nothing here waits
+    //! for the network, so a slow or missing answer never holds up a frame.
+
+    use super::Textures;
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    /// `GET /textures/{nickname}`: the skin's URL and model, 204 for a name
+    /// without a skin (`https://docs.ely.by/en/skins-system.html`).
+    const TEXTURES: &str = "https://skinsystem.ely.by/textures/";
+
+    /// Whether `url` names a picture on Ely.by's own storage: the only hosts an
+    /// answer may point at, as [`crate::skins::unpack`] checks a profile's.
+    fn storage(url: &str) -> bool {
+        let Some(rest) = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+        else {
+            return false;
+        };
+        let host = rest
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        host == "ely.by" || host.ends_with(".ely.by")
+    }
+
+    /// Whether `name` can be a player's (1 to 16 letters, digits or `_`): an NPC's
+    /// styled name is never asked for.
+    pub fn is_name(name: &str) -> bool {
+        (1..=16).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+
+    /// The skin of `/textures/{nickname}`'s answer,
+    /// `{"SKIN": {"url": ..., "metadata": {"model": "slim"}}}`; `None` when it
+    /// names no skin this game takes. A cape is left out: one that failed to
+    /// download would fail the skin with it ([`crate::skins::lookup`]).
+    pub fn parse(json: &str) -> Option<Textures> {
+        let answer: serde_json::Value = serde_json::from_str(json).ok()?;
+        let skin = &answer["SKIN"];
+        let url = skin["url"].as_str()?;
+        // Ely.by names its storage over plain HTTP; ask for the same picture over
+        // TLS, as a profile's own texture URLs are.
+        let url = match url.strip_prefix("http://") {
+            Some(rest) => format!("https://{rest}"),
+            None => url.to_owned(),
+        };
+        if !storage(&url) {
+            return None;
+        }
+        Some(Textures {
+            skin: Some(url),
+            slim: skin["metadata"]["model"].as_str() == Some("slim"),
+            // The name's skin comes from the profile service Ely.by is, so any
+            // player may wear it (`lookup`'s `require_secure`), as an online-mode
+            // server's signed `textures` property lets one.
+            signed: true,
+            ..Textures::default()
+        })
+    }
+
+    /// Ely.by's answer for `name`: `Some(skin, or None for a name without one)`,
+    /// `None` when it gave no answer at all (offline, a timeout, a bad status).
+    fn fetch(name: &str) -> Option<Option<Textures>> {
+        use std::io::Read;
+        let response = match crate::auth::agent()
+            .get(&format!("{TEXTURES}{name}"))
+            .call()
+        {
+            Ok(response) => response,
+            // 404: no such name on Ely.by, the same as a name without a skin.
+            Err(ureq::Error::Status(404, _)) => return Some(None),
+            // Any other status, or no connection: no answer; ask again next session.
+            Err(_) => return None,
+        };
+        if response.status() == 204 {
+            return Some(None);
+        }
+        if response.status() != 200 {
+            return None;
+        }
+        let mut body = String::new();
+        response
+            .into_reader()
+            .take(64 << 10)
+            .read_to_string(&mut body)
+            .ok()?;
+        Some(parse(&body))
+    }
+
+    /// The most names kept on disk: a session on a busy server does not grow the
+    /// file without end.
+    const KEPT_NAMES: usize = 512;
+
+    /// What Ely.by answered for a name: its skin, or `None` for a name without one.
+    type Answer = Option<Textures>;
+
+    /// Names asked of Ely.by and what it answered, this session and the last ones.
+    pub struct Lookup {
+        /// This session's answers, by the name in lower case (Ely.by tells names
+        /// apart without case).
+        answers: HashMap<String, Answer>,
+        /// Asked this session, not answered yet.
+        asked: HashSet<String>,
+        /// The answers kept on disk (`file`), shown until this session's come.
+        kept: HashMap<String, Answer>,
+        file: Option<PathBuf>,
+        /// `None` when Ely.by gave no answer (offline, a timeout): what was kept
+        /// stands.
+        send: Sender<(String, Option<Answer>)>,
+        done: Receiver<(String, Option<Answer>)>,
+    }
+
+    impl Default for Lookup {
+        fn default() -> Self {
+            let (send, done) = channel();
+            Self {
+                answers: HashMap::new(),
+                asked: HashSet::new(),
+                kept: HashMap::new(),
+                file: None,
+                send,
+                done,
+            }
+        }
+    }
+
+    impl Lookup {
+        /// Keeps the answers in `file`, and reads the ones it holds.
+        pub fn keep_in(&mut self, file: PathBuf) {
+            self.kept = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|v| v.as_object().cloned())
+                .map(|names| {
+                    names
+                        .into_iter()
+                        .map(|(name, answer)| (name, answer_of(&answer)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.file = Some(file);
+        }
+
+        /// `name`'s skin on Ely.by: this session's answer, else the one kept from
+        /// the last; asked the first time, and `None` until it answers.
+        pub fn textures(&mut self, name: &str) -> Option<Textures> {
+            self.receive();
+            if !is_name(name) {
+                return None;
+            }
+            let key = name.to_ascii_lowercase();
+            if let Some(answer) = self.answers.get(&key) {
+                return answer.clone();
+            }
+            // A tab list of a busy server asks for many names at once: at most
+            // this many questions are in flight, and a name not started yet is
+            // asked at the next frame.
+            const IN_FLIGHT: usize = 8;
+            if self.asked.len().saturating_sub(self.answers.len()) >= IN_FLIGHT {
+                return self.kept.get(&key).cloned().flatten();
+            }
+            // A name asked once: a failed thread leaves it to be asked again.
+            let send = self.send.clone();
+            let asked = key.clone();
+            match std::thread::Builder::new()
+                .name("ely.by".into())
+                .spawn(move || {
+                    let answer = fetch(&asked);
+                    let _ = send.send((asked, answer));
+                }) {
+                Ok(_) => {
+                    self.asked.insert(key.clone());
+                }
+                Err(e) => log::warn!("Horizon: Ely.by skin: {e}"),
+            }
+            self.kept.get(&key).cloned().flatten()
+        }
+
+        /// The answers that came, kept on disk when they changed what was kept.
+        fn receive(&mut self) {
+            let mut changed = false;
+            while let Ok((key, answer)) = self.done.try_recv() {
+                // No answer: what was kept stands for this session.
+                let answer = match answer {
+                    Some(answer) => answer,
+                    None => self.kept.get(&key).cloned().flatten(),
+                };
+                if self.kept.get(&key) != Some(&answer) {
+                    if self.kept.len() >= KEPT_NAMES
+                        && !self.kept.contains_key(&key)
+                        && let Some(old) = self.kept.keys().next().cloned()
+                    {
+                        self.kept.remove(&old);
+                    }
+                    self.kept.insert(key.clone(), answer.clone());
+                    changed = true;
+                }
+                self.answers.insert(key, answer);
+            }
+            if changed && let Some(file) = &self.file {
+                let names: serde_json::Map<String, serde_json::Value> = self
+                    .kept
+                    .iter()
+                    .map(|(name, answer)| (name.clone(), value_of(answer)))
+                    .collect();
+                if let Some(dir) = file.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Err(e) = std::fs::write(file, serde_json::Value::Object(names).to_string()) {
+                    log::warn!("Horizon: could not keep Ely.by's skins: {e}");
+                }
+            }
+        }
+    }
+
+    /// An answer as the file keeps it: `{"skin": url, "slim": bool}`, or null.
+    fn value_of(answer: &Answer) -> serde_json::Value {
+        match answer {
+            Some(t) => serde_json::json!({"skin": t.skin, "slim": t.slim}),
+            None => serde_json::Value::Null,
+        }
+    }
+
+    fn answer_of(value: &serde_json::Value) -> Answer {
+        Some(Textures {
+            skin: Some(value["skin"].as_str()?.to_owned()),
+            slim: value["slim"].as_bool() == Some(true),
+            signed: true,
+            ..Textures::default()
+        })
+    }
+
+    /// The answers of this game, kept beside the skins it downloads
+    /// (`assets/skins` under the game's folder).
+    fn shared() -> &'static std::sync::Mutex<Lookup> {
+        static SHARED: std::sync::OnceLock<std::sync::Mutex<Lookup>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| {
+            let mut lookup = Lookup::default();
+            if let Ok(dir) = std::env::current_dir() {
+                lookup.keep_in(dir.join("assets/skins/elyby.json"));
+            }
+            std::sync::Mutex::new(lookup)
+        })
+    }
+
+    /// `name`'s skin on Ely.by, or `None`: not there, not answered yet, or Ely.by
+    /// never answered this session. Never blocks: the question is asked on a
+    /// thread of its own the first time.
+    pub fn textures(name: &str) -> Option<Textures> {
+        shared()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .textures(name)
+    }
+
+    /// Where the answers are kept: the file [`shared`] reads, for a test.
+    #[cfg(test)]
+    fn file_in(dir: &std::path::Path) -> PathBuf {
+        dir.join("assets/skins/elyby.json")
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_skin_and_its_model_from_the_answer() {
+            let wide = r#"{"SKIN":{"url":"http://ely.by/storage/skins/69c6740d2993e5d6f6a7fc92420efc29.png"}}"#;
+            let t = parse(wide).unwrap();
+            assert_eq!(
+                t.skin.as_deref(),
+                Some("https://ely.by/storage/skins/69c6740d2993e5d6f6a7fc92420efc29.png")
+            );
+            assert!(!t.slim && t.signed && t.cape.is_none());
+            let slim = r#"{"SKIN":{"url":"https://ely.by/storage/skins/a.png","metadata":{"model":"slim"}},"CAPE":{"url":"https://ely.by/storage/cloaks/b.png"}}"#;
+            let t = parse(slim).unwrap();
+            assert!(t.slim);
+            assert!(t.cape.is_none());
+            assert!(parse("").is_none());
+            assert!(parse(r#"{"CAPE":{"url":"https://ely.by/storage/cloaks/b.png"}}"#).is_none());
+        }
+
+        #[test]
+        fn only_ely_storage_urls_are_taken() {
+            for url in [
+                "https://ely.by/storage/skins/a.png",
+                "http://skinsystem.ely.by/skins/a.png",
+                "https://textures.ely.by/a.png",
+            ] {
+                let json = serde_json::json!({"SKIN": {"url": url}}).to_string();
+                assert!(parse(&json).is_some(), "{url}");
+            }
+            for url in [
+                "https://ely.by.evil.example/storage/skin.png",
+                "https://ely.by@evil.example/storage/skin.png",
+                "file:///etc/passwd",
+                "ftp://ely.by/storage/skin.png",
+            ] {
+                let json = serde_json::json!({"SKIN": {"url": url}}).to_string();
+                assert!(parse(&json).is_none(), "{url}");
+            }
+        }
+
+        #[test]
+        fn only_player_names_are_asked() {
+            assert!(is_name("ErickSkrauch"));
+            assert!(is_name("a_1"));
+            assert!(!is_name(""));
+            assert!(!is_name("§6Shopkeeper"));
+            assert!(!is_name("seventeen_letters"));
+            assert!(!is_name("two words"));
+            let mut lookup = Lookup::default();
+            assert!(lookup.textures("§cNPC").is_none());
+            assert!(lookup.answers.is_empty());
+        }
+
+        #[test]
+        fn answers_kept_on_disk_show_at_the_next_start() {
+            let dir =
+                std::env::temp_dir().join(format!("horizon-elyby-kept-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let file = file_in(&dir);
+            let skin = Textures {
+                skin: Some("http://ely.by/storage/skins/a.png".into()),
+                slim: true,
+                signed: true,
+                ..Textures::default()
+            };
+            let mut lookup = Lookup::default();
+            lookup.keep_in(file.clone());
+            // As the asking thread would answer, without asking.
+            lookup
+                .asked
+                .extend(["steve".to_owned(), "nobody".to_owned()]);
+            lookup
+                .send
+                .send(("steve".into(), Some(Some(skin.clone()))))
+                .unwrap();
+            lookup.send.send(("nobody".into(), Some(None))).unwrap();
+            assert_eq!(lookup.textures("Steve"), Some(skin.clone()));
+            assert_eq!(lookup.textures("nobody"), None);
+
+            let mut next = Lookup::default();
+            next.keep_in(file);
+            next.asked
+                .extend(["steve".to_owned(), "nobody".to_owned(), "new".to_owned()]);
+            assert_eq!(next.textures("STEVE"), Some(skin));
+            assert!(next.textures("new").is_none());
+            // No answer this time: what was kept stands.
+            next.send.send(("steve".to_owned(), None)).unwrap();
+            assert!(next.textures("steve").is_some_and(|t| t.slim));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        #[ignore = "asks skinsystem.ely.by"]
+        fn ely_by_answers_a_known_name() {
+            let t = fetch("ErickSkrauch").expect("an answer").expect("a skin");
+            assert!(t.skin.unwrap().contains("ely.by"));
+            assert_eq!(fetch("zzzznosuchname123"), Some(None));
+        }
+
+        #[test]
+        #[ignore = "asks skinsystem.ely.by"]
+        fn a_known_name_arrives_without_blocking_and_is_kept() {
+            let dir =
+                std::env::temp_dir().join(format!("horizon-elyby-live-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut lookup = Lookup::default();
+            lookup.keep_in(file_in(&dir));
+            // The first call only asks: it answers nothing and must not wait.
+            assert!(lookup.textures("ErickSkrauch").is_none());
+            let mut found = None;
+            for _ in 0..100 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if let Some(skin) = lookup.textures("ErickSkrauch") {
+                    found = Some(skin);
+                    break;
+                }
+            }
+            let skin = found.expect("ely.by answered");
+            assert!(skin.skin.is_some_and(|url| url.contains("ely.by")));
+            // The answer is kept for the next start.
+            let mut next = Lookup::default();
+            next.keep_in(file_in(&dir));
+            assert!(next.textures("ErickSkrauch").is_some());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        #[ignore = "asks skinsystem.ely.by and downloads the picture"]
+        fn the_answer_downloads_as_a_skin() {
+            use crate::skins::{Downloader, lookup};
+            let dir =
+                std::env::temp_dir().join(format!("horizon-elyby-png-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let textures = fetch("ErickSkrauch").expect("an answer").expect("a skin");
+            let mut downloads = Downloader::new(dir.clone());
+            // `lookup` answers the skin's location once its picture downloaded and
+            // decoded (a 64x64 or 64x32 skin), as the game shows it.
+            let mut skin = None;
+            for _ in 0..200 {
+                skin = lookup(&textures, true, |kind, url| downloads.state(kind, url));
+                if skin.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let skin = skin.expect("the skin's picture downloads and decodes");
+            assert!(skin.starts_with("skins/"), "{skin}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
