@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import base64
 import errno
-import fcntl
 import hashlib
 import http.client
 import json
@@ -20,6 +19,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+
+try:
+    import fcntl
+except ImportError:  # Windows: helpers stay importable; run_once still refuses to sync.
+    fcntl = None
 
 TRACKER = ".offline-horizon-upstream-sha"
 CANDIDATE_PREFIX = "offlinehorizon/candidate"
@@ -258,10 +262,9 @@ def guard_release_workflow(path: Path) -> None:
             # The upstream Linux CI dependency set can expand. Preserve a valid
             # existing package list; inherit_official_ci_dependencies() will align
             # it with the exact approved official workflow immediately afterwards.
-            prefix = test_step + ""
-            if content.count(prefix) != 1:
+            if content.count(test_step) != 1:
                 raise SyncError("Unknown Linux test dependencies; refusing unsafe workflow patch")
-            package_line = content.split(prefix, 1)[1].split("\n", 1)[0]
+            package_line = content.split(test_step, 1)[1].split("\n", 1)[0]
             packages = package_line.split()
             if (len(packages) != len(set(packages)) or len(packages) < 4
                     or any(not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", p) for p in packages)
@@ -672,6 +675,16 @@ def upstream_sha(url: str) -> str:
     return parts[0]
 
 
+def _api_str(value) -> str:
+    """Sort-safe text from a GitHub field that may be missing or null."""
+    return value if isinstance(value, str) else ""
+
+
+def _api_int(value) -> int:
+    """Sort-safe integer from a GitHub field that may be missing, null or non-numeric."""
+    return value if type(value) is int else 0
+
+
 def github_api(path: str, token: str) -> dict:
     """Read GitHub Actions status; an API failure must never approve a source update."""
     headers = {
@@ -687,7 +700,8 @@ def github_api(path: str, token: str) -> dict:
             data = json.load(response)
     except urllib.error.HTTPError as error:
         raise SyncError(f"Upstream CI status unavailable (GitHub HTTP {error.code})") from error
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, http.client.IncompleteRead) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        # URLError, timeouts, connection resets mid-read, truncated or invalid JSON.
         raise SyncError(f"Upstream CI status unavailable ({type(error).__name__})") from error
     if not isinstance(data, dict):
         raise SyncError("Unexpected GitHub Actions API response")
@@ -742,8 +756,8 @@ def upstream_ci_ready(sha: str, token: str) -> tuple[bool, str]:
         ]
         if not runs:
             return False, f"{workflow}: no main/push CI run for {sha[:12]}"
-        run = max(runs, key=lambda r: (r.get("created_at", ""), r.get("run_attempt", 0),
-                                       r.get("id", 0)))
+        run = max(runs, key=lambda r: (_api_str(r.get("created_at")), _api_int(r.get("run_attempt")),
+                                       _api_int(r.get("id"))))
         if run.get("status") != "completed" or run.get("conclusion") != "success":
             return False, (f"{workflow}: {run.get('status') or 'unknown'} / "
                            f"{run.get('conclusion') or 'pending'}")
@@ -808,7 +822,7 @@ def latest_green_upstream_sha(token: str) -> tuple[str | None, str]:
         # GitHub lists recent workflow runs first. Re-sort explicitly, so a
         # delayed completion cannot make an old green commit look newer.
         ordered = sorted(
-            runs, key=lambda r: (r.get("created_at", ""), r.get("id", 0))
+            runs, key=lambda r: (_api_str(r.get("created_at")), _api_int(r.get("id")))
             if isinstance(r, dict) else ("", 0), reverse=True,
         )
         for run in ordered:
@@ -1026,14 +1040,15 @@ def apply_source_edits(repo: Path) -> None:
             elif count or not after or original.count(after) != 1:
                 raise SyncError(f"Source edit needs review: {relative} {title.strip()}")
         if replacements:
-            edited = original
-            limit = len(original)
-            for start, end, after in sorted(replacements, reverse=True):
-                if end > limit:
+            parts = []
+            offset = 0
+            for start, end, after in sorted(replacements):
+                if start < offset:
                     raise SyncError(f"Source edits overlap: {relative}")
-                edited = edited[:start] + after + edited[end:]
-                limit = start
-            updated[path] = edited.encode("utf-8")
+                parts.extend((original[offset:start], after))
+                offset = end
+            parts.append(original[offset:])
+            updated[path] = "".join(parts).encode("utf-8")
     for path, contents in updated.items():
         path.write_bytes(contents)
     add_launcher_translations(repo)
@@ -1117,9 +1132,14 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
     if fork != DEFAULT_FORK and not source.is_dir():
         raise SyncError(f"Local source checkout not found: {source}")
 
+    if fcntl is None:
+        raise SyncError("Synchronization requires POSIX file locking (fcntl)")
     work_root.mkdir(parents=True, exist_ok=True)
     with (work_root / ".sync.lock").open("w") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SyncError("Another synchronization run holds the work lock") from None
         # An explicit SHA is a controlled manual build: it names the source itself, so a
         # repository that no longer answers (deleted or made private) does not block it. The
         # CI gate below still decides whether that SHA is approved.
@@ -1134,7 +1154,7 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
             raise SyncError("Invalid upstream main commit SHA")
         if force_sha:
             # Explicit SHA is for controlled manual tests; it too must be green.
-            latest, reason = force_sha, ""
+            latest = force_sha
             approved, reason = upstream_ci_ready(latest, token)
             if not approved:
                 return {"result": "waiting_upstream_ci", "upstream": latest,
@@ -1161,6 +1181,8 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
         dry_state = work_root / ".last-dry-run.json"
         if dry_run and not force_sha and dry_state.is_file():
             previous = json.loads(dry_state.read_text(encoding="utf-8"))
+            if not isinstance(previous, dict):
+                raise SyncError(f"Invalid dry-run state: {dry_state}")
             # Previous sync versions cached unverified main HEADs. Do not treat
             # those values as green baselines or block a historical green SHA.
             dry_sha = previous.get("upstream") if previous.get("selection") == "green" else None
@@ -1185,7 +1207,6 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                          "--branch", "main", *(["--depth=1"] if fork == DEFAULT_FORK else []),
                          fork, str(repo)], env=env)
             fork_head = git(repo, "rev-parse", "HEAD")
-            fork_parent = fork_head
             old_sha = None
             try:
                 old_sha = git(repo, "show", f"HEAD:{TRACKER}").strip()
@@ -1205,7 +1226,7 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                         "current": old_sha, "pushed": False}
 
             branch = candidate_branch(
-                latest, fork_parent,
+                latest, fork_head,
                 policy_fingerprint(manifest) if fork == DEFAULT_FORK else "",
             )
             # A candidate already under test must never be rewritten or built repeatedly.
@@ -1219,7 +1240,7 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                         raise SyncError("Invalid candidate ref returned by origin")
                     return {"result": "candidate_exists", "upstream": latest,
                             "upstream_head": head, "branch": branch,
-                            "commit": remote_sha, "fork_parent": fork_parent,
+                            "commit": remote_sha, "fork_parent": fork_head,
                             "pushed": False}
             git(repo, "remote", "add", "upstream", upstream)
             if fork == DEFAULT_FORK:
@@ -1250,18 +1271,17 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                 patch = staging / "upstream.patch"
                 patch_paths = [p for p in paths if p not in SPECIAL_PATHS]
 
+                official_file_updates = 0
                 if old_sha is None:
-                    overlay_repo = source
-                    before = git(overlay_repo, "status", "--porcelain")
-                    difference = [base_sha]
+                    before = git(source, "status", "--porcelain")
                     with patch.open("wb") as f:
-                        cmd = ["git", "-c", "safe.directory=*", "-C", str(overlay_repo),
-                               "diff", "--binary", "--full-index", *difference, "--", *patch_paths]
+                        cmd = ["git", "-c", "safe.directory=*", "-C", str(source),
+                               "diff", "--binary", "--full-index", base_sha, "--", *patch_paths]
                         proc = subprocess.run(cmd, stdout=f, stderr=subprocess.PIPE, timeout=900)
                     if proc.returncode:
                         raise SyncError("Cannot capture initial fork overlay: "
                                         + proc.stderr.decode(errors="replace")[-1800:])
-                    if before != git(overlay_repo, "status", "--porcelain"):
+                    if before != git(source, "status", "--porcelain"):
                         raise SyncError("Fork source changed while snapshotting; retry later")
                     # The original base was fetched together with the green SHA.
                     git(repo, "checkout", "--quiet", "--detach", latest, env=env)
@@ -1273,11 +1293,11 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                     current_files = git_tree_files(repo, fork_head)
                     new_files = git_tree_files(repo, latest)
                     owned = set(paths)
-                    unowned_drift = sorted(
+                    unowned_drift = [
                         p for p in set(current_files) | set(new_files)
                         if p not in owned and p != TRACKER
                         and current_files.get(p) != new_files.get(p)
-                    )
+                    ]
                     if old_sha == latest and not unowned_drift:
                         return {"result": "unchanged", "upstream": latest,
                                 "upstream_head": head, "pushed": False}
@@ -1291,15 +1311,16 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                     if proc.returncode:
                         raise SyncError("Cannot compute fork-only patch: "
                                         + proc.stderr.decode(errors="replace")[-1800:])
-                    update_paths = sorted(set(unowned_drift) | (
-                        (set(current_files) | set(new_files)) & owned
-                    ))
+                    official_file_updates = len(unowned_drift) + sum(
+                        p in current_files or p in new_files for p in owned
+                    )
                     git(repo, "checkout", "--quiet", "--detach", latest, env=env)
                     mode = "incremental"
 
-                if patch.stat().st_size == 0 and mode == "bootstrap":
+                patch_bytes = patch.stat().st_size
+                if not patch_bytes and mode == "bootstrap":
                     raise SyncError("Initial fork overlay is empty; refusing to lose modifications")
-                if patch.stat().st_size:
+                if patch_bytes:
                     try:
                         git(repo, "apply", "--3way", "--whitespace=nowarn", str(patch), env=env)
                     except SyncError:
@@ -1328,7 +1349,7 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                         )
                         git(repo, "add", "--", "tools/addresses.json", env=env)
                 apply_special_paths(repo, source, fork, fork_head, env, old_sha)
-                if mode == "bootstrap" and fork != DEFAULT_FORK:
+                if mode == "bootstrap":
                     # Local test fixtures may include reviewed, untracked paths.
                     # Add only explicitly reviewed regular files from the manifest.
                     for relative in paths:
@@ -1362,8 +1383,6 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                         raise SyncError("Unapproved source changes remain: "
                                         + ", ".join(sorted(unowned_after)[:10]))
 
-                patch_bytes = patch.stat().st_size
-                official_file_updates = len(update_paths) if mode == "incremental" else 0
             (repo / TRACKER).write_text(latest + "\n", encoding="ascii")
 
             # Minimal deterministic checks suitable for a 2 GB server; GitHub does all builds.
@@ -1398,13 +1417,13 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                 return {"result": "unchanged", "upstream": latest,
                         "upstream_head": head, "pushed": False}
             commit_env = candidate_commit_env(env)
-            commit = git(repo, "commit-tree", tree, "-p", fork_parent,
+            commit = git(repo, "commit-tree", tree, "-p", fork_head,
                          "-m", f"sync: upstream {latest[:12]} (keep FreeHorizon changes)",
                          env=commit_env)
-            changed = git(repo, "diff", "--shortstat", fork_parent, commit)
+            changed = git(repo, "diff", "--shortstat", fork_head, commit)
             outcome = {"result": "prepared" if dry_run else "candidate_pushed", "mode": mode,
                        "upstream": latest, "upstream_head": head,
-                       "branch": branch, "fork_parent": fork_parent, "commit": commit,
+                       "branch": branch, "fork_parent": fork_head, "commit": commit,
                        "patch_bytes": patch_bytes,
                        "official_file_updates": official_file_updates,
                        "summary": changed,
@@ -1483,18 +1502,25 @@ def github_write(token: str, method: str, path: str, payload: dict | None = None
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request("https://api.github.com" + path, data=body,
                                      headers=headers, method=method)
+    limit = 8_000_000
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
-            raw = response.read(4_000_000)
-            return json.loads(raw) if raw else {}
+            raw = response.read(limit + 1)
     except urllib.error.HTTPError as error:
         detail = error.read(2_000).decode("utf-8", "replace").strip()
         if error.code == 404 and missing_ok:
             return None
         raise SyncError(f"GitHub {method} {path.split('?')[0]}: HTTP {error.code}"
                         + (f" {detail}" if detail else "")) from None
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+    except (OSError, http.client.HTTPException) as error:
         raise SyncError(f"GitHub {method} failed: {type(error).__name__}") from None
+    if len(raw) > limit:
+        # A clipped body would only surface as a misleading JSON error.
+        raise SyncError(f"GitHub {method} {path.split('?')[0]}: response exceeds {limit} bytes")
+    try:
+        return json.loads(raw) if raw else {}
+    except ValueError:
+        raise SyncError(f"GitHub {method} failed: invalid JSON") from None
 
 
 def copy_asset(token: str, upload_url: str, asset: dict) -> dict:
@@ -1507,32 +1533,37 @@ def copy_asset(token: str, upload_url: str, asset: dict) -> dict:
     target = urllib.parse.urlsplit(upload_url.split("{", 1)[0])
     if target.scheme != "https" or target.hostname != "uploads.github.com":
         raise SyncError("Unexpected GitHub upload destination")
-    source = urllib.request.urlopen(
-        urllib.request.Request(source_url, headers={"User-Agent": "FreeHorizon-nightly-publisher"}),
-        timeout=600,
-    )
+    request = urllib.request.Request(source_url,
+                                     headers={"User-Agent": "FreeHorizon-nightly-publisher"})
     client = http.client.HTTPSConnection(target.hostname, timeout=600)
     try:
-        client.putrequest("POST", target.path + "?" + urllib.parse.urlencode({"name": name}))
-        client.putheader("Authorization", f"Bearer {token}")
-        client.putheader("Accept", "application/vnd.github+json")
-        client.putheader("Content-Type", "application/octet-stream")
-        client.putheader("Content-Length", str(size))
-        client.putheader("User-Agent", "FreeHorizon-nightly-publisher")
-        client.endheaders()
-        sent = 0
-        with source:
+        # The download is closed on every path, including a failed upload handshake.
+        with urllib.request.urlopen(request, timeout=600) as source:
+            client.putrequest("POST", target.path + "?" + urllib.parse.urlencode({"name": name}))
+            client.putheader("Authorization", f"Bearer {token}")
+            client.putheader("Accept", "application/vnd.github+json")
+            client.putheader("Content-Type", "application/octet-stream")
+            client.putheader("Content-Length", str(size))
+            client.putheader("User-Agent", "FreeHorizon-nightly-publisher")
+            client.endheaders()
+            sent = 0
             for chunk in iter(lambda: source.read(1 << 20), b""):
-                client.send(chunk)
                 sent += len(chunk)
+                if sent > size:
+                    # Never send more bytes than the declared Content-Length.
+                    raise SyncError(f"Nightly archive changed while copying: {name}")
+                client.send(chunk)
         if sent != size:
             raise SyncError(f"Nightly archive changed while copying: {name}")
         response = client.getresponse()
         raw = response.read(200_000)
         if response.status != 201:
             raise SyncError(f"Nightly upload failed: HTTP {response.status} ({name})")
-        return json.loads(raw) if raw else {}
-    except OSError as error:
+        uploaded = json.loads(raw) if raw else {}
+        if not isinstance(uploaded, dict):
+            raise SyncError(f"Nightly upload returned an unexpected response ({name})")
+        return uploaded
+    except (OSError, http.client.HTTPException, ValueError) as error:
         raise SyncError(f"Nightly upload transport failed ({name}): {type(error).__name__}") from None
     finally:
         client.close()
@@ -1698,9 +1729,15 @@ def main() -> int:
                               rebuild=args.rebuild)
         print(json.dumps({"at": when, **result}, ensure_ascii=False), flush=True)
         return 0
-    except (SyncError, subprocess.TimeoutExpired, BlockingIOError, OSError, ValueError) as error:
+    except (SyncError, subprocess.TimeoutExpired, OSError, ValueError,
+            http.client.HTTPException) as error:
         print(json.dumps({"at": when, "result": "failed",
                           "error": str(error)}, ensure_ascii=False), flush=True)
+        return 1
+    except (KeyError, TypeError, AttributeError) as error:
+        # Malformed API data: still one structured failure line, never a publish.
+        print(json.dumps({"at": when, "result": "failed",
+                          "error": f"{type(error).__name__}: {error}"}, ensure_ascii=False), flush=True)
         return 1
 
 

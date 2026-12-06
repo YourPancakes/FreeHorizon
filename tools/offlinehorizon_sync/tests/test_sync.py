@@ -113,10 +113,14 @@ class ManifestPolicyTests(unittest.TestCase):
         for preserved in ("launcher/src/account.rs", "launcher/src/backend.rs",
                           "crates/horizon-core/src/no_ai.rs"):
             self.assertIn(preserved, manifest)
-        self.assertFalse(
-            any(p.startswith("crates/") and p != "crates/horizon-core/src/no_ai.rs"
-                for p in manifest),
-            "Engine patches must not overwrite a verified upstream revision",
+        self.assertEqual(
+            {path for path in manifest if path.startswith("crates/")},
+            {
+                "crates/horizon-client-render/src/skins.rs",
+                "crates/horizon-client/src/game/network/remote/skins.rs",
+                "crates/horizon-core/src/no_ai.rs",
+            },
+            "The engine overlay must contain only reviewed paths",
         )
 
 
@@ -175,7 +179,7 @@ class WorkflowSafetyTests(unittest.TestCase):
     def test_candidate_release_guard_is_immutable_and_idempotent(self):
         original = "\n".join([
             "name: FreeHorizon",
-            "  source:",
+            "  tests:",
             "      - name: Linux test dependencies",
             "        run: |",
             "          sudo apt-get update",

@@ -7,27 +7,31 @@ The workflow promotes the SHA only after all fork jobs pass.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 
-from sync import latest_green_upstream_sha, sync_token
+from sync import (DEFAULT_UPSTREAM, _api_int, _api_str, ci_gate_enabled,
+                  latest_green_upstream_sha, publish_nightly, sync_token, upstream_sha)
 
 STATE = Path(os.environ.get("SYNC_GREEN_STATE", "/work/.last-green-upstream.json"))
-POLL_SECONDS = max(60, int(os.environ.get("SYNC_POLL_SECONDS", "120")))
-RETRY_SECONDS = max(POLL_SECONDS, int(os.environ.get("SYNC_RETRY_SECONDS", "300")))
+POLL_SECONDS = 24 * 60 * 60
+RETRY_SECONDS = max(1, int(os.environ.get("SYNC_RETRY_SECONDS", "300")))
 FORK = "YourPancakes/FreeHorizon"
 API = "https://api.github.com"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 CANDIDATE = re.compile(r"^offlinehorizon/candidate/([0-9a-f]{40})-([0-9a-f]{12})(?:-([0-9a-f]{12}))?$")
-STATE_VERSION = 11  # Enforce four-platform release equivalence before skipping builds.
+STATE_VERSION = 15  # Enforce four-platform release equivalence before skipping builds.
+WORKFLOW = f"repos/{FORK}/actions/workflows/offline-game.yml"
+POLL_RESULTS = {"unchanged", "candidate_pushed", "candidate_exists", "already_ahead", "disabled"}
 
 
 def github_json(path: str, token: str) -> dict:
@@ -64,15 +68,19 @@ def read_state() -> dict:
 def write_state(state: dict) -> None:
     state = dict(state, policy_version=STATE_VERSION)
     STATE.parent.mkdir(parents=True, exist_ok=True)
-    temp = STATE.with_suffix(".tmp")
-    temp.write_text(json.dumps(state, sort_keys=True) + "\n", encoding="utf-8")
-    temp.replace(STATE)
+    fd, filename = tempfile.mkstemp(dir=STATE.parent, prefix=".watcher-")
+    temp = Path(filename)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(json.dumps(state, sort_keys=True) + "\n")
+        temp.replace(STATE)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
-def run_sync() -> dict:
+def run_sync(green: str) -> dict:
     proc = subprocess.run(
-        [sys.executable, "/app/sync.py", "--once"],
-        env=dict(os.environ),
+        [sys.executable, str(Path(__file__).with_name("sync.py")), "--once", "--upstream-sha", green],
         capture_output=True, text=True, timeout=3600, check=False,
     )
     if proc.stdout:
@@ -91,18 +99,13 @@ def run_sync() -> dict:
 
 
 def existing_dispatch(token: str, branch: str, commit: str) -> bool:
-    query = urllib.parse.urlencode({"branch": branch, "event": "workflow_dispatch", "per_page": 30})
-    data = github_json(f"repos/{FORK}/actions/workflows/offline-game.yml/runs?{query}", token)
-    return any(
-        isinstance(run, dict) and run.get("head_sha") == commit
-        for run in data.get("workflow_runs", [])
-    )
+    return bool(candidate_runs(token, branch, commit))
 
 
 def dispatch(token: str, branch: str) -> None:
     body = json.dumps({"ref": branch}).encode("utf-8")
     request = urllib.request.Request(
-        f"{API}/repos/{FORK}/actions/workflows/offline-game.yml/dispatches",
+        f"{API}/{WORKFLOW}/dispatches",
         data=body, method="POST",
         headers={"Accept": "application/vnd.github+json",
                  "Authorization": f"Bearer {token}",
@@ -120,9 +123,11 @@ REDISPATCH_BACKOFF = 1800  # seconds, doubled per attempt
 
 def candidate_runs(token: str, branch: str, commit: str) -> list:
     query = urllib.parse.urlencode({"branch": branch, "event": "workflow_dispatch", "per_page": 30})
-    data = github_json(f"repos/{FORK}/actions/workflows/offline-game.yml/runs?{query}", token)
-    return [r for r in data.get("workflow_runs", [])
-            if isinstance(r, dict) and r.get("head_sha") == commit]
+    data = github_json(f"{WORKFLOW}/runs?{query}", token)
+    runs = data.get("workflow_runs")
+    if not isinstance(runs, list):
+        raise ValueError("Invalid candidate workflow runs")
+    return [run for run in runs if isinstance(run, dict) and run.get("head_sha") == commit]
 
 
 def monitor_candidate(token: str, state: dict) -> None:
@@ -140,7 +145,7 @@ def monitor_candidate(token: str, state: dict) -> None:
         dispatch(token, branch)
         print(f"CI_MISSING: re-dispatched candidate {commit[:12]}", flush=True)
         return
-    latest = max(runs, key=lambda r: r.get("created_at", ""))
+    latest = max(runs, key=lambda r: (_api_str(r.get("created_at")), _api_int(r.get("id"))))
     if latest.get("status") != "completed":
         print(f"CI_RUNNING: candidate {commit[:12]} ({latest.get('html_url')})", flush=True)
         return
@@ -167,7 +172,24 @@ def cycle(token: str) -> str:
     if os.environ.get("SYNC_PUBLISH") != "1":
         print("Automatic publication disabled (SYNC_PUBLISH != 1); no candidate or release created", flush=True)
         return "disabled"
-    green, reason = latest_green_upstream_sha(token)
+    # The launcher's Nightly tab reads the fork's `nightly` tag: keep it pointing at the newest
+    # published archives. Idempotent, and never fatal for the rest of the cycle.
+    try:
+        nightly = publish_nightly(token=token)
+        if nightly.get("result") != "nightly_current":
+            print(f"Nightly: {json.dumps(nightly, ensure_ascii=False)}", flush=True)
+    except Exception as exc:  # noqa: BLE001 - Nightly must never block source synchronization
+        print(f"Nightly publication skipped: {type(exc).__name__}: {exc}", flush=True)
+    if ci_gate_enabled():
+        green, reason = latest_green_upstream_sha(token)
+    else:
+        # An upstream that publishes sources only: its main head is the approved revision,
+        # and our own candidate build is the gate before anything reaches players.
+        try:
+            green = upstream_sha(os.environ.get("UPSTREAM_URL", DEFAULT_UPSTREAM))
+            reason = "upstream CI gate disabled"
+        except (OSError, RuntimeError, ValueError) as exc:
+            green, reason = None, f"cannot read upstream main: {exc}"
     if green is None:
         print(f"No fully green official revision yet: {reason}", flush=True)
         return "waiting_upstream_ci"
@@ -177,12 +199,12 @@ def cycle(token: str) -> str:
     if previous.get("policy_version") == STATE_VERSION and previous.get("event") == event:
         try:
             monitor_candidate(token, previous)
-        except (OSError, ValueError, RuntimeError, urllib.error.URLError) as exc:
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
             print(f"CI monitor error (non-fatal): {exc}", flush=True)
         return "unchanged"
 
     print(f"Approved official Horizon {green[:12]}; fork main {current[:12]}", flush=True)
-    outcome = run_sync()
+    outcome = run_sync(green)
     status = outcome.get("result")
     if status in ("candidate_pushed", "candidate_exists"):
         branch, commit = outcome.get("branch"), outcome.get("commit")
@@ -208,23 +230,23 @@ def cycle(token: str) -> str:
 def main() -> None:
     print(f"Checking official Horizon green history every {POLL_SECONDS}s; "
           f"retry every {RETRY_SECONDS}s; state={STATE}", flush=True)
-    retry_at = 0.0
     while True:
+        started = time.monotonic()
+        delay = RETRY_SECONDS
         try:
             token = sync_token()
             if not token:
                 raise RuntimeError("GitHub token missing")
-            if time.monotonic() >= retry_at:
-                status = cycle(token)
-                retry_at = (time.monotonic() + RETRY_SECONDS
-                            if status not in ("unchanged", "candidate_pushed",
-                                              "candidate_exists", "already_ahead")
-                            else 0.0)
+            if cycle(token) in POLL_RESULTS:
+                delay = max(0, POLL_SECONDS - (time.monotonic() - started))
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
-                urllib.error.URLError) as exc:
-            retry_at = time.monotonic() + RETRY_SECONDS
+                http.client.HTTPException) as exc:
             print(f"Green-upstream watcher failed (retrying): {exc}", flush=True)
-        time.sleep(POLL_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - malformed API data must not kill the daemon
+            # The next cycle re-reads GitHub state, so an interrupted dispatch is not repeated.
+            print(f"Green-upstream watcher failed unexpectedly (retrying): "
+                  f"{type(exc).__name__}: {exc}", flush=True)
+        time.sleep(delay)
 
 
 if __name__ == "__main__":
