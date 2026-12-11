@@ -269,6 +269,7 @@ jobs:
           persist-credentials: false
       - name: Require exact candidate provenance and fully green official source
         env:
+          UPSTREAM_URL: "https://github.com/horizon-rust/horizon.git"
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |

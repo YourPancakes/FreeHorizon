@@ -639,6 +639,15 @@ def restore_launcher_picker(repo: Path) -> None:
 UPSTREAM_SLUG_RE = re.compile(
     r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(?:\.git)?/?"
 )
+GITLAB_PROJECT_RE = re.compile(
+    r"https://gitlab\.com/((?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)+"
+    r"[A-Za-z0-9_][A-Za-z0-9_.-]*?)(?:\.git)?/?"
+)
+
+
+def gitlab_project(url: str) -> str | None:
+    match = GITLAB_PROJECT_RE.fullmatch(url.strip())
+    return urllib.parse.quote(match[1], safe="") if match else None
 
 
 def upstream_repo(url: str | None = None) -> str:
@@ -708,6 +717,96 @@ def github_api(path: str, token: str) -> dict:
     return data
 
 
+# Horizon's GitLab pipeline splits GitHub's verify job into these named jobs.
+GITLAB_REQUIRED_JOBS = (
+    "verify-scope", "verify-tree", "verify-lint", "verify-server",
+    "verify-launcher", "verify-test", "verify-mod-api", "parity-main",
+)
+
+
+def gitlab_api(project: str, path: str, expected: type) -> dict | list:
+    request = urllib.request.Request(
+        f"https://gitlab.com/api/v4/projects/{project}/{path}",
+        headers={"Accept": "application/json", "User-Agent": "FreeHorizon-upstream-CI-gate"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as error:
+        raise SyncError(f"GitLab upstream API unavailable (HTTP {error.code})") from error
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        raise SyncError(f"GitLab upstream API unavailable ({type(error).__name__})") from error
+    if not isinstance(data, expected):
+        raise SyncError("Unexpected GitLab upstream API response")
+    return data
+
+
+def gitlab_main_pipelines(project: str, *, page: int = 1, per_page: int = 15,
+                          sha: str | None = None) -> list:
+    params = {"ref": "main", "source": "push", "order_by": "id", "sort": "desc",
+              "page": page, "per_page": per_page}
+    if sha is not None:
+        params["sha"] = sha
+    pipelines = gitlab_api(project, f"pipelines?{urllib.parse.urlencode(params)}", list)
+    for pipeline in pipelines:
+        if (not isinstance(pipeline, dict) or _api_int(pipeline.get("id")) <= 0
+                or not SHA_RE.fullmatch(_api_str(pipeline.get("sha")))
+                or pipeline.get("ref") != "main" or pipeline.get("source") != "push"
+                or (sha is not None and pipeline["sha"] != sha)):
+            raise SyncError("Unexpected GitLab main push pipeline")
+    return sorted(pipelines, key=lambda pipeline: pipeline["id"], reverse=True)
+
+
+def gitlab_pipeline_ready(project: str, pipeline: dict) -> tuple[bool, str]:
+    pipeline_id = pipeline["id"]
+    if pipeline.get("status") != "success":
+        return False, f"GitLab pipeline {pipeline_id}: {pipeline.get('status') or 'unknown'}"
+    jobs = gitlab_api(project, f"pipelines/{pipeline_id}/jobs?per_page=100", list)
+    if len(jobs) >= 100:
+        return False, f"GitLab pipeline {pipeline_id}: cannot verify every CI job (pagination)"
+    required = {name: [] for name in GITLAB_REQUIRED_JOBS}
+    for job in jobs:
+        if not isinstance(job, dict) or not isinstance(job.get("name"), str):
+            raise SyncError(f"GitLab pipeline {pipeline_id}: invalid CI job")
+        if job["name"] in required:
+            required[job["name"]].append(job)
+    for name, matches in required.items():
+        if len(matches) != 1:
+            return False, f"GitLab pipeline {pipeline_id}: required job {name} missing or ambiguous"
+        job = matches[0]
+        commit, job_pipeline = job.get("commit"), job.get("pipeline")
+        if (job.get("ref") != "main" or not isinstance(commit, dict)
+                or commit.get("id") != pipeline["sha"] or not isinstance(job_pipeline, dict)
+                or job_pipeline.get("id") != pipeline_id):
+            raise SyncError(f"GitLab pipeline {pipeline_id}: job {name} has unexpected provenance")
+        if job.get("status") != "success":
+            return False, f"GitLab pipeline {pipeline_id}: job {name}: {job.get('status') or 'unknown'}"
+    return True, f"GitLab main pipeline {pipeline_id}: verify, launcher and parity-main passed"
+
+
+def latest_green_gitlab_sha(project: str, pages: int) -> tuple[str | None, str]:
+    seen: set[str] = set()
+    examined = 0
+    reason = "GitLab has no main push pipelines to verify"
+    for page in range(1, pages + 1):
+        pipelines = gitlab_main_pipelines(project, page=page)
+        for pipeline in pipelines:
+            sha = pipeline["sha"]
+            if sha in seen:
+                continue
+            seen.add(sha)
+            if pipeline.get("status") == "success":
+                examined += 1
+                if examined > 15:
+                    return None, "More than 15 GitLab pipelines need job verification"
+            approved, reason = gitlab_pipeline_ready(project, pipeline)
+            if approved:
+                return sha, reason
+        if len(pipelines) < 15:
+            break
+    return None, reason
+
+
 def upstream_repository_present(repo: str, token: str) -> bool:
     """Whether GitHub still publishes the repository the CI gate polls.
 
@@ -727,7 +826,7 @@ def upstream_repository_present(repo: str, token: str) -> bool:
     return True
 
 
-def upstream_ci_ready(sha: str, token: str) -> tuple[bool, str]:
+def upstream_ci_ready(sha: str, token: str, *, upstream: str | None = None) -> tuple[bool, str]:
     """Require all mandatory upstream main checks to pass on this *exact* SHA.
 
     'checks' runs verify and launcher tests; 'parity-main' runs vanilla parity.
@@ -737,7 +836,16 @@ def upstream_ci_ready(sha: str, token: str) -> tuple[bool, str]:
     """
     if not ci_gate_enabled():
         return True, "upstream CI gate disabled (UPSTREAM_CI_GATE=off)"
-    repo = upstream_repo()
+    url = os.environ.get("UPSTREAM_URL", DEFAULT_UPSTREAM) if upstream is None else upstream
+    project = gitlab_project(url)
+    if project is not None:
+        if not SHA_RE.fullmatch(sha):
+            raise SyncError("Invalid SHA in GitLab CI check")
+        pipelines = gitlab_main_pipelines(project, sha=sha, per_page=1)
+        if not pipelines:
+            return False, f"GitLab has no main push pipeline for {sha[:12]}"
+        return gitlab_pipeline_ready(project, pipelines[0])
+    repo = upstream_repo(url)
     if not upstream_repository_present(repo, token):
         return True, (f"{repo}: upstream repository is gone (GitHub HTTP 404), "
                       "so its CI cannot be checked")
@@ -797,15 +905,19 @@ def upstream_ci_ready(sha: str, token: str) -> tuple[bool, str]:
     return True, "checks/verify, checks/launcher (legacy or verify (launcher)) and parity-main passed"
 
 
-def latest_green_upstream_sha(token: str) -> tuple[str | None, str]:
+def latest_green_upstream_sha(token: str, *, upstream: str | None = None) -> tuple[str | None, str]:
     """Find the newest push on main with BOTH CI suites green, not merely HEAD.
 
     Query only successful parity-main runs, rather than scanning thousands
     of cancelled or pending runs. For each candidate SHA, also require a
     fully green checks workflow before it can be selected.
     """
-    repo = upstream_repo()
+    url = os.environ.get("UPSTREAM_URL", DEFAULT_UPSTREAM) if upstream is None else upstream
     pages = max(1, min(10, int(os.environ.get("UPSTREAM_CI_SCAN_PAGES", "5"))))
+    project = gitlab_project(url)
+    if project is not None:
+        return latest_green_gitlab_sha(project, pages)
+    repo = upstream_repo(url)
     seen: set[str] = set()
     examined = 0
     for page in range(1, pages + 1):
@@ -843,7 +955,8 @@ def latest_green_upstream_sha(token: str) -> tuple[str | None, str]:
             # their other required checks failed. Retry next cycle safely.
             if examined > 15:
                 return None, "More than 15 green-parity candidates need verification"
-            approved, reason = upstream_ci_ready(sha, token)
+            approved, reason = (upstream_ci_ready(sha, token) if upstream is None
+                                else upstream_ci_ready(sha, token, upstream=upstream))
             if approved:
                 return sha, reason
         if len(runs) < 15:
@@ -851,15 +964,25 @@ def latest_green_upstream_sha(token: str) -> tuple[str | None, str]:
     return None, f"No fully green upstream commit found among {len(seen)} successful parity-main runs"
 
 
-def upstream_is_descendant(older: str, newer: str, token: str) -> bool:
+def upstream_is_descendant(older: str, newer: str, token: str, *,
+                           upstream: str | None = None) -> bool:
     """Prevent falling back to an older green SHA or adopting a divergent branch."""
     if older == newer:
         return True
     if not SHA_RE.fullmatch(older) or not SHA_RE.fullmatch(newer):
         raise SyncError("Invalid SHA in upstream ancestry check")
+    url = os.environ.get("UPSTREAM_URL", DEFAULT_UPSTREAM) if upstream is None else upstream
+    project = gitlab_project(url)
+    if project is not None:
+        query = urllib.parse.urlencode([("refs[]", older), ("refs[]", newer)])
+        response = gitlab_api(project, f"repository/merge_base?{query}", dict)
+        merge_base = _api_str(response.get("id"))
+        if not SHA_RE.fullmatch(merge_base):
+            raise SyncError("GitLab could not establish upstream commit ancestry")
+        return merge_base == older
     try:
         response = github_api(
-            f"repos/{upstream_repo()}/compare/{older}...{newer}?per_page=1&page=2", token
+            f"repos/{upstream_repo(url)}/compare/{older}...{newer}?per_page=1&page=2", token
         )
     except SyncError as error:
         # A repository that is gone cannot contradict the recorded history, the same rule the CI
@@ -1054,7 +1177,39 @@ def apply_source_edits(repo: Path) -> None:
     add_launcher_translations(repo)
 
 
-def prepare_official_source(repo: Path, fork_head: str, latest: str, env: dict) -> None:
+def configure_candidate_upstream(repo: Path, upstream: str) -> None:
+    """Keep the fork's manual sync and promotion on the selected source provider."""
+    upstream = upstream.strip()
+    if gitlab_project(upstream) is None:
+        upstream_repo(upstream)
+    workflows = repo / ".github" / "workflows"
+    release = workflows / "offline-game.yml"
+    manual = workflows / "offline-upstream-sync.yml"
+    release_text, release_count = re.subn(
+        r"(?m)^(      - name: Require exact candidate provenance and fully green official source\n"
+        r"        env:\n)(?:          UPSTREAM_URL: [^\n]+\n)?(?=          GH_TOKEN: )",
+        lambda match: match[1] + f'          UPSTREAM_URL: "{upstream}"\n',
+        release.read_text(encoding="utf-8"),
+    )
+    manual_text, manual_count = re.subn(
+        r"(?m)^      UPSTREAM_URL: [^\n]+$", f'      UPSTREAM_URL: "{upstream}"',
+        manual.read_text(encoding="utf-8"),
+    )
+    if release_count != 1 or manual_count != 1:
+        raise SyncError("Fork workflow upstream configuration changed")
+    legacy_ref = r"^offlinehorizon/candidate/[0-9a-f]{40}-[0-9a-f]{12}$"
+    versioned_ref = r"^offlinehorizon/candidate/[0-9a-f]{40}-[0-9a-f]{12}(-[0-9a-f]{12})?$"
+    manual_text = manual_text.replace(legacy_ref, versioned_ref)
+    if manual_text.count(versioned_ref) != 1:
+        raise SyncError("Fork manual sync candidate validation changed")
+    release.write_text(release_text, encoding="utf-8")
+    manual.write_text(manual_text, encoding="utf-8")
+    controller = repo / "tools" / "offlinehorizon_sync" / "sync.py"
+    controller.write_bytes(Path(__file__).read_bytes())
+
+
+def prepare_official_source(repo: Path, fork_head: str, latest: str, env: dict,
+                            *, upstream: str) -> None:
     git(repo, "checkout", "--quiet", "--detach", latest, env=env)
     apply_source_edits(repo)
     for path in (
@@ -1067,6 +1222,7 @@ def prepare_official_source(repo: Path, fork_head: str, latest: str, env: dict) 
     apply_special_paths(repo, repo, DEFAULT_FORK, fork_head, env)
     workflow = repo / ".github" / "workflows" / "offline-game.yml"
     guard_release_workflow(workflow)
+    configure_candidate_upstream(repo, upstream)
     content = workflow.read_text(encoding="utf-8")
     content = re.sub(r"(?ms)^  tests:\n.*?(?=^  [a-z][a-z0-9_-]*:[ \t]*$)", "", content)
     for old, new in (
@@ -1147,6 +1303,8 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
             try:
                 head = upstream_sha(upstream)
             except SyncError:
+                if gitlab_project(upstream) is not None:
+                    raise
                 head = force_sha
         else:
             head = upstream_sha(upstream)
@@ -1155,7 +1313,7 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
         if force_sha:
             # Explicit SHA is for controlled manual tests; it too must be green.
             latest = force_sha
-            approved, reason = upstream_ci_ready(latest, token)
+            approved, reason = upstream_ci_ready(latest, token, upstream=upstream)
             if not approved:
                 return {"result": "waiting_upstream_ci", "upstream": latest,
                         "reason": reason, "pushed": False}
@@ -1163,18 +1321,18 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
             if not ci_gate_enabled():
                 latest, reason = head, "upstream CI gate disabled (UPSTREAM_CI_GATE=off)"
             else:
-                latest, reason = latest_green_upstream_sha(token)
+                latest, reason = latest_green_upstream_sha(token, upstream=upstream)
             if latest is None:
                 return {"result": "waiting_upstream_ci", "upstream_head": head,
                         "reason": reason, "pushed": False}
         # Only a commit in the present main history is eligible.
-        if not upstream_is_descendant(latest, head, token):
+        if not upstream_is_descendant(latest, head, token, upstream=upstream):
             return {"result": "upstream_history_changed", "upstream": latest,
                     "upstream_head": head, "pushed": False}
         # The fork overlay is based on BASE_SHA. Never transplant it onto
         # a successful but OLDER upstream commit: that is a downgrade with
         # unrelated API changes and can generate hundreds of merge conflicts.
-        if not upstream_is_descendant(base_sha, latest, token):
+        if not upstream_is_descendant(base_sha, latest, token, upstream=upstream):
             return {"result": "waiting_green_after_base",
                     "upstream_head": head, "last_green": latest,
                     "base": base_sha, "pushed": False}
@@ -1190,7 +1348,7 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                 return {"result": "unchanged", "upstream": latest,
                         "upstream_head": head, "pushed": False}
             if isinstance(dry_sha, str) and SHA_RE.fullmatch(dry_sha):
-                if not upstream_is_descendant(dry_sha, latest, token):
+                if not upstream_is_descendant(dry_sha, latest, token, upstream=upstream):
                     return {"result": "already_ahead", "upstream": latest,
                             "current": dry_sha, "pushed": False}
         staging = Path(tempfile.mkdtemp(prefix="sync-", dir=work_root))
@@ -1221,7 +1379,7 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
             if old_sha == latest and not rebuild and (not dry_run or not force_sha or fork != DEFAULT_FORK):
                 return {"result": "unchanged", "upstream": latest,
                         "upstream_head": head, "pushed": False}
-            if old_sha and not upstream_is_descendant(old_sha, latest, token):
+            if old_sha and not upstream_is_descendant(old_sha, latest, token, upstream=upstream):
                 return {"result": "already_ahead", "upstream": latest,
                         "current": old_sha, "pushed": False}
 
@@ -1248,11 +1406,13 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                     git(repo, "fetch", "--quiet", "--no-tags", "--depth=1",
                         "upstream", latest, env=env)
                 except SyncError:
+                    if gitlab_project(upstream) is not None:
+                        raise
                     # The upstream repository can be gone while the fork keeps the history it
                     # was synced from: the committed source is then fetched from the fork.
                     git(repo, "fetch", "--quiet", "--no-tags", "--depth=1",
                         "origin", latest, env=env)
-                prepare_official_source(repo, fork_head, latest, env)
+                prepare_official_source(repo, fork_head, latest, env, upstream=upstream)
                 mode = "source_edits"
                 patch_bytes = len(SOURCE_EDITS.encode("utf-8"))
                 official_file_updates = 0
@@ -3394,7 +3554,7 @@ diff --git a/launcher/src/glass_versions.rs b/launcher/src/glass_versions.rs
 index 09c59f084fc341278a92c304151be165c1fd2e73..717ab4d48041310e57f244d71f9f517f1f4a166e 100644
 --- a/launcher/src/glass_versions.rs
 +++ b/launcher/src/glass_versions.rs
-@@ -167,32 +167,5 @@ impl Launcher {
+@@ -184,32 +184,5 @@ impl Launcher {
                  .into_any_element()
          };
 -        let sponsor = (!self.links.sponsor.is_empty()).then(|| {
@@ -3420,7 +3580,7 @@ index 09c59f084fc341278a92c304151be165c1fd2e73..717ab4d48041310e57f244d71f9f517f
 -                        ))),
 -                )
 -                .child(
--                    ui::quiet_icon("sponsor", Some("github"), tr("Sponsor on GitHub"), 36., &t)
+-                    ui::quiet_icon("sponsor", None, tr("Sponsor"), 36., &t)
 -                        .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url)),
 -                )
 -        });
@@ -3644,7 +3804,7 @@ index 6eddbec4f7d7adef9856af93d05ab689c050ccbc..cd474bc3747d6381199401fae2132980
 -        })
 -        .detach();
          let mut settings = Settings::load();
-@@ -194,4 +170,15 @@ impl Launcher {
+@@ -194,3 +170,14 @@ impl Launcher {
              proxy_focused: false,
              proxy_focus: cx.focus_handle(),
 +            player_name_input: {
@@ -3661,7 +3821,6 @@ index 6eddbec4f7d7adef9856af93d05ab689c050ccbc..cd474bc3747d6381199401fae2132980
 +            confirm_remove_profile: None,
 +            rename_profile: None,
              settings,
-             settings_save_error: None,
 @@ -222,5 +209,5 @@ impl Launcher {
              sign_in_state: None,
              keychain: None,
@@ -3684,9 +3843,10 @@ diff --git a/launcher/src/location_page.rs b/launcher/src/location_page.rs
 index 7beec5ecab4496cf4f45a0691bac308b42de04ba..44dd38161c0ab270d67e06c323f0acb25f63ffa8 100644
 --- a/launcher/src/location_page.rs
 +++ b/launcher/src/location_page.rs
-@@ -220,5 +220,13 @@ impl Launcher {
+@@ -247,6 +247,14 @@ impl Launcher {
                          )
                          .child(move_button)
+                         .children(real_action)
 +                        .child(
 +                            button("about-delete-all-data", tr("Delete all"), Kind::Secondary, &t).on_click(
 +                                cx.listener(|this, _: &ClickEvent, _, cx| {

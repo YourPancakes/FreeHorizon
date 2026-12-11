@@ -22,7 +22,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       SYNC_PUBLISH: '1'
       SOURCE_PATH: ${{ github.workspace }}
-      UPSTREAM_URL: https://github.com/horizon-rust/horizon.git
+      UPSTREAM_URL: "https://github.com/horizon-rust/horizon.git"
       FORK_URL: https://github.com/YourPancakes/FreeHorizon.git
       BASE_SHA: b880384691b88d317553067109d28e785990bda3
     steps:
@@ -74,7 +74,7 @@ jobs:
           status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["result"])' "$RUNNER_TEMP/offlinehorizon-candidate.json")
           if [[ "$status" == candidate_pushed || "$status" == candidate_exists ]]; then
             branch=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["branch"])' "$RUNNER_TEMP/offlinehorizon-candidate.json")
-            [[ "$branch" =~ ^offlinehorizon/candidate/[0-9a-f]{40}-[0-9a-f]{12}$ ]] || exit 1
+            [[ "$branch" =~ ^offlinehorizon/candidate/[0-9a-f]{40}-[0-9a-f]{12}(-[0-9a-f]{12})?$ ]] || exit 1
             gh workflow run offline-game.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
           else
             echo "No new candidate to build: $status"
