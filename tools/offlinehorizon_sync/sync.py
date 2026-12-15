@@ -1208,10 +1208,16 @@ def configure_candidate_upstream(repo: Path, upstream: str) -> None:
     controller.write_bytes(Path(__file__).read_bytes())
 
 
+def disable_inherited_runner_watch(repo: Path) -> None:
+    """Do not import upstream's scheduled runner watchdog into FreeHorizon."""
+    (repo / ".github/workflows/runner-watch.yml").unlink(missing_ok=True)
+
+
 def prepare_official_source(repo: Path, fork_head: str, latest: str, env: dict,
                             *, upstream: str) -> None:
     git(repo, "checkout", "--quiet", "--detach", latest, env=env)
     apply_source_edits(repo)
+    disable_inherited_runner_watch(repo)
     for path in (
         ".github/workflows/launcher.yml",
         ".github/workflows/offline-game.yml",
@@ -5363,16 +5369,6 @@ index d7e1f36..fd5f619 100644
            [ "$(wc -l < "$(git rev-parse --git-path FETCH_HEAD)")" -eq 1 ]
            base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
            saves=false
-diff --git a/.github/workflows/runner-watch.yml b/.github/workflows/runner-watch.yml
-index 9eb6447..49126f9 100644
---- a/.github/workflows/runner-watch.yml
-+++ b/.github/workflows/runner-watch.yml
-@@ -31,4 +31,4 @@ jobs:
-       - name: Jobs waiting for a self-hosted runner
-         env:
-           GH_TOKEN: ${{ github.token }}
--        run: python3 tools/ci/runner_watch.py ${{ inputs.dry_run && '--dry-run' || '' }}
-+        run: python3 tools/ci/runner_watch.py --repo "$GITHUB_REPOSITORY" ${{ inputs.dry_run && '--dry-run' || '' }}
 diff --git a/tests/test_cache_saves.py b/tests/test_cache_saves.py
 index f1973d8..3f9986d 100644
 --- a/tests/test_cache_saves.py

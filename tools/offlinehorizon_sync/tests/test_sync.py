@@ -39,6 +39,20 @@ class LauncherTranslationTests(unittest.TestCase):
 
 
 class SourceEditTests(unittest.TestCase):
+    def test_inherited_runner_watch_is_removed_without_touching_other_workflows(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            watch = workflows / "runner-watch.yml"
+            watch.write_text("on: schedule\n", encoding="utf-8")
+            other = workflows / "ci.yml"
+            other.write_text("on: push\n", encoding="utf-8")
+            for _ in range(2):
+                sync.disable_inherited_runner_watch(root)
+                self.assertFalse(watch.exists())
+                self.assertEqual(other.read_text(encoding="utf-8"), "on: push\n")
+
     def test_edits_only_the_unique_source_range_and_is_idempotent(self):
         edits = (
             "diff --git a/game.rs b/game.rs\n"
