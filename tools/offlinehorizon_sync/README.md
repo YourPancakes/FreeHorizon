@@ -1,44 +1,33 @@
 # FreeHorizon synchronization and releases
 
-The VPS watcher (`scheduler.py`) checks GitHub every 120 seconds for the
-**newest completely green commit in the official `horizon-rust/horizon` main
-history**. It is not tied to the Nightly tag. An upstream main HEAD which is
-still pending or red does not block the most recent older fully green SHA.
-The controller requires successful official `checks/verify`,
-`checks/launcher` and `parity-main` on the **same exact commit**.
+FreeHorizon has no scheduled, push-triggered or pull-request-triggered GitHub
+Actions workflows. Inherited repository-maintenance bots are removed. Tests
+and builds remain available through explicit manual dispatch; reusable
+workflows can only run when called by another workflow.
 
-When the selected official green SHA is newer than the fork's recorded upstream
-SHA, `sync.py` builds an immutable
-`offlinehorizon/candidate/<upstream40>-<fork-base12>` branch. **It never
-pushes untested merged source to `main`.** The watcher dispatches
-`offline-game.yml` on that branch. No repeat dispatch is made for an already
-observed candidate or failed build while the fork base and green upstream SHA
-remain unchanged.
+To update FreeHorizon, open GitHub Actions and run **FreeHorizon upstream sync**
+on `main`. It selects the newest fully green official commit, prepares an
+immutable candidate branch, and dispatches one combined game/launcher release
+build with an explicit confirmation. An existing candidate run is not
+dispatched again. Retry a failed build manually in GitHub Actions.
 
-The combined workflow tests the fork and builds all game, dedicated-server
-and launcher targets on the candidate SHA. Only when every required job is
-successful may `promote` fast-forward the fork's `main` to the **exact
-tested SHA**, after verifying the original fork parent and the official CI again.
-The same run publishes a single combined `v0.2.X` release using the already
-built assets, without rebuilding on the promoted `main` SHA.
+The combined release requires the candidate SHA, a successful build, and the
+existing promotion and upstream-verification checks before it updates main
+or publishes a release. A manual dispatch of **FreeHorizon game release**
+on the candidate branch requires the confirmation value `build`.
 
-If fork tests fail, the old `main` and published release stay unchanged.
-A newer fully green official commit or a changed fork main can cause another
-candidate to be prepared; no code is changed automatically to make red tests
-green. A main push which races promotion blocks the candidate and requires
-re-staging and re-testing.
+The old VPS watcher no longer polls or retries. Running `scheduler.py` without
+arguments exits without touching GitHub; `scheduler.py --once` is an explicit
+single-cycle alternative (with the existing `SYNC_PUBLISH=1` authorization).
+Stop any already-deployed older watcher/service on the VPS and update its
+checkout to this revision; changing the repository alone cannot stop a
+process running older code.
 
-`.github/workflows/offline-upstream-sync.yml` is now **manual fallback only**;
-the old every-four-hours GitHub Actions schedule is disabled. The VPS watcher
-provides prompt detection without continuous paid GitHub runners. A manual
-`workflow_dispatch` invokes the same safe staging and candidate dispatch.
+The source-import policy strips automatic workflow events and removes the
+unneeded upstream bots on each update, so upstream sync cannot restore them.
 
 Run the synchronization regression tests:
 
 ```sh
 python3 -m unittest discover -s tools/offlinehorizon_sync/tests -p 'test_*.py' -q
 ```
-
-Publication requires game tests, all five cross-platform build targets and
-complete game/server/launcher archives. Use `rebuild_029` on a deliberate
-manual `offline-game.yml` run to rebuild `v0.2.9`.

@@ -57,5 +57,30 @@ class UnifiedReleaseTests(unittest.TestCase):
         self.assertEqual(publish["env"]["VERSION"], launcher["env"]["HORIZON_LAUNCHER_VERSION"])
 
 
+class ManualWorkflowPolicyTests(unittest.TestCase):
+    def test_no_active_workflow_has_an_automatic_trigger(self):
+        files = sorted([*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml")])
+        self.assertTrue(files)
+        for path in files:
+            with self.subTest(workflow=path.name):
+                workflow = load(path.name)
+                events = workflow.get("on", workflow.get(True))
+                if isinstance(events, str):
+                    events = {events}
+                elif isinstance(events, dict):
+                    events = set(events)
+                else:
+                    self.fail(f"Unexpected workflow trigger format: {events!r}")
+                self.assertTrue(events)
+                self.assertLessEqual(events, {"workflow_dispatch", "workflow_call"})
+
+    def test_combined_build_requires_explicit_confirmation(self):
+        workflow = load("offline-game.yml")
+        events = workflow.get("on", workflow.get(True))
+        confirmation = events["workflow_dispatch"]["inputs"]["confirmation"]
+        self.assertIs(confirmation["required"], True)
+        self.assertIn("inputs.confirmation == 'build'", workflow["jobs"]["source"]["if"])
+
+
 if __name__ == "__main__":
     unittest.main()

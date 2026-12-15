@@ -4,8 +4,6 @@ name: pack load bench
 # request can show its numbers next to main's. Started by hand, or by a push to a `pack-bench/*` branch (a fork can't
 # start a workflow its main lacks), against the current repository's main.
 on:
-  push:
-    branches: ['pack-bench/**']
   workflow_dispatch:
     inputs:
       base:
@@ -14,6 +12,7 @@ on:
       scale:
         description: How many times the default pack sizes
         default: '1'
+
 permissions:
   contents: read
 env:

@@ -6,9 +6,8 @@ name: parity-main
 # for the merge that broke them is not part of this run (tools/parity_main.py bisect, by hand). Releases ship only a
 # commit whose parity-main passed (tools/release_train.py), so nothing a harness catches reaches players.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+
 permissions:
   contents: read
   # tools/parity_main.py base reads earlier runs.

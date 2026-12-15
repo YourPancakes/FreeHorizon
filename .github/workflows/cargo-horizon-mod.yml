@@ -7,14 +7,8 @@ name: cargo-horizon-mod
 # (`platforms()` there) and publishes nothing; a manual run (`gh workflow run cargo-horizon-mod --ref <branch>`) builds
 # every row without publishing, the check before a tag.
 on:
-  push:
-    tags: ['cargo-horizon-mod-v*']
   workflow_dispatch:
-  pull_request:
-    paths:
-      - 'crates/cargo-horizon-mod/**'
-      - 'tools/horizon_mod_binstall.py'
-      - '.github/workflows/cargo-horizon-mod.yml'
+
 permissions:
   contents: read
 jobs:

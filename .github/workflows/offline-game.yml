@@ -6,12 +6,12 @@ name: FreeHorizon game release
 # The sync controller admits upstream
 # commits only after upstream checks/verify, checks/launcher and parity-main pass.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
     inputs:
+      confirmation:
+        description: Type build to start one combined release build
+        type: string
+        required: true
       rebuild_029:
         description: Rebuild the combined v0.2.9 release
         type: boolean
@@ -27,7 +27,7 @@ concurrency:
 jobs:
 
   source:
-    if: github.repository == 'YourPancakes/FreeHorizon' && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/offlinehorizon/candidate/')
+    if: github.repository == 'YourPancakes/FreeHorizon' && github.event_name == 'workflow_dispatch' && inputs.confirmation == 'build' && startsWith(github.ref, 'refs/heads/offlinehorizon/candidate/')
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}

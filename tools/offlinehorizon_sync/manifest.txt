@@ -71,3 +71,8 @@ tools/ci/runner_watch.py
 tests/test_launcher_workflow.py
 tests/test_launcher_verification.py
 tests/test_release_train.py
+tests/test_ci_runners.py
+tests/test_claim_command.py
+tests/test_overlap_note.py
+tests/test_pr_labels.py
+tests/test_triage_command.py

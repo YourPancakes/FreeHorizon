@@ -1213,8 +1213,89 @@ def disable_inherited_runner_watch(repo: Path) -> None:
     (repo / ".github/workflows/runner-watch.yml").unlink(missing_ok=True)
 
 
+
+DISABLED_FORK_WORKFLOWS = frozenset({
+    "cancel-on-close.yml", "claim-command.yml", "crowdin.yml", "needs-info.yml",
+    "nightly-command.yml", "overlap-note.yml", "pr-labels.yml", "run-parity.yml",
+    "runner-watch.yml", "stale-prs.yml", "triage-command.yml",
+})
+MANUAL_FORK_CHECKS = frozenset({"mod-registry.yml", "telemetry-server.yml", "wasm-std-hosts.yml"})
+MANUAL_EVENTS = {"workflow_dispatch", "workflow_call"}
+
+
+def manual_workflow_events(text: str, *, allow_manual: bool = False) -> str | None:
+    """Keep only manual dispatch/call events, or drop an automatic-only workflow.
+
+    Preserve manual inputs and callable contracts. Fail closed on a trigger
+    syntax we cannot safely interpret; never import a new automatic event.
+    """
+    lines = text.splitlines(keepends=True)
+    top = [i for i, line in enumerate(lines) if re.match(r"""^(?:on|'on'|"on"):""", line)]
+    if len(top) != 1:
+        raise SyncError("Workflow trigger is missing, duplicated or unsupported")
+    start = top[0]
+    value = lines[start].split(":", 1)[1].strip()
+    if value and not value.startswith("#"):
+        if value in MANUAL_EVENTS:
+            return text
+        raise SyncError("Unsupported inline workflow trigger")
+    end = start + 1
+    while end < len(lines) and (not lines[end].strip() or lines[end].startswith((" ", "#"))):
+        end += 1
+    block = lines[start + 1:end]
+    event_matches = [(i, m.group(1), m.group(2)) for i, line in enumerate(block)
+                     if (m := re.match(r"^( +)([A-Za-z_]+):", line))]
+    if not event_matches:
+        raise SyncError("Workflow trigger block has no supported events")
+    indent = min(len(spaces) for _, spaces, _ in event_matches)
+    events = [(i, name) for i, spaces, name in event_matches if len(spaces) == indent]
+    names = [name for _, name in events]
+    if len(names) != len(set(names)):
+        raise SyncError("Duplicate workflow events")
+    if any(not (not line.strip() or line.lstrip().startswith("#") or
+                line.startswith(" " * (indent + 1)) or
+                re.match(r"^" + " " * indent + r"[A-Za-z_]+:", line)) for line in block):
+        raise SyncError("Unsupported workflow trigger mapping")
+    if set(names) <= MANUAL_EVENTS:
+        return text
+    kept = []
+    for pos, (first, name) in enumerate(events):
+        if name in MANUAL_EVENTS:
+            stop = events[pos + 1][0] if pos + 1 < len(events) else len(block)
+            kept.extend(block[first:stop])
+    newline = "\r\n" if "\r\n" in text else "\n"
+    if not kept:
+        if not allow_manual:
+            return None
+        kept = [" " * indent + "workflow_dispatch:" + newline]
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return "".join(lines[:start + 1] + kept + [newline] + lines[end:])
+
+
+def enforce_fork_workflows(repo: Path) -> set[str]:
+    """Remove inherited bots and automatic events on every upstream import."""
+    workflows = repo / ".github/workflows"
+    changed = set()
+    for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
+        if path.is_symlink() or not path.is_file():
+            raise SyncError(f"Unexpected workflow path: {path}")
+        original = path.read_bytes().decode("utf-8")
+        name = path.stem + ".yml"
+        fixed = (None if name in DISABLED_FORK_WORKFLOWS else
+                 manual_workflow_events(original, allow_manual=name in MANUAL_FORK_CHECKS))
+        if fixed is None:
+            path.unlink()
+        elif fixed != original:
+            path.write_bytes(fixed.encode("utf-8"))
+        else:
+            continue
+        changed.add(path.relative_to(repo).as_posix())
+    return changed
+
+
 def prepare_official_source(repo: Path, fork_head: str, latest: str, env: dict,
-                            *, upstream: str) -> None:
+                            *, upstream: str) -> set[str]:
     git(repo, "checkout", "--quiet", "--detach", latest, env=env)
     apply_source_edits(repo)
     disable_inherited_runner_watch(repo)
@@ -1274,6 +1355,7 @@ def prepare_official_source(repo: Path, fork_head: str, latest: str, env: dict,
     release_guard.write_text(release_policy, encoding="utf-8")
     enforce_offline_telemetry(repo)
     fix_windows_mimalloc_cstr(repo)
+    return enforce_fork_workflows(repo)
 
 
 def run_once(*, dry_run: bool = True, source: Path | None = None,
@@ -1420,7 +1502,7 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                     # was synced from: the committed source is then fetched from the fork.
                     git(repo, "fetch", "--quiet", "--no-tags", "--depth=1",
                         "origin", latest, env=env)
-                prepare_official_source(repo, fork_head, latest, env, upstream=upstream)
+                workflow_changes = prepare_official_source(repo, fork_head, latest, env, upstream=upstream)
                 mode = "source_edits"
                 patch_bytes = len(SOURCE_EDITS.encode("utf-8"))
                 official_file_updates = 0
@@ -1570,7 +1652,7 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
             git(repo, "add", "--all", env=env)
             tree = git(repo, "write-tree", env=env)
             if fork == DEFAULT_FORK:
-                allowed = set(paths) | {
+                allowed = set(paths) | workflow_changes | {
                     TRACKER, "crates/horizon-telemetry/src/lib.rs",
                     "crates/horizon-threads/src/allocator_stats.rs",
                 }
@@ -5645,6 +5727,97 @@ index f37f687..52b55e0 100644
      print(f"{len(waiting)} job(s) waiting over {args.hours:g} h for a self-hosted runner; issue: {issue}; "
            f"action: {action}")
      if args.dry_run or action is None:
+'''
+SOURCE_EDITS += r'''diff --git a/tests/test_ci_runners.py b/tests/test_ci_runners.py
+--- a/tests/test_ci_runners.py
++++ b/tests/test_ci_runners.py
+@@ -226,5 +226,3 @@
+-        # Pushes to main and hand starts; never a pull request's event, which would run another's code beside the
+-        # secrets (pull_request_target reports main's ref).
+-        self.assertEqual(set(self.workflow[True]), {"workflow_dispatch", "push"})
+-        self.assertEqual(self.workflow[True]["push"], {"branches": ["main"]})
+-        # The default branch's commit, resolved in the plan job, where no cache entry is restored.
++        # Only hand starts in FreeHorizon; never an automatic event that could run another's code beside secrets.
++        self.assertEqual(set(self.workflow[True]), {"workflow_dispatch"})
++        # The default branch's commit, resolved in the plan job, where no cache entry is restored.
+diff --git a/tests/test_claim_command.py b/tests/test_claim_command.py
+--- a/tests/test_claim_command.py
++++ b/tests/test_claim_command.py
+@@ -255,14 +255,3 @@
+-    def test_workflow_is_safe(self):
+-        text = (ROOT / ".github/workflows/claim-command.yml").read_text()
+-        run_lines = [l.strip() for l in text.splitlines() if l.strip().startswith("run:")]
+-        self.assertEqual(run_lines, ["run: python3 tools/ci/claim_command.py command",
+-                                     "run: python3 tools/ci/claim_command.py release"])
+-        self.assertEqual(text.count("persist-credentials: false"), 2)
+-        self.assertEqual(text.count("ref: main"), 2)
+-        self.assertNotIn("pull_request_target", text)
+-        self.assertNotIn("contents: write", text)
+-        self.assertNotIn("pull-requests: write", text)
+-        for line in text.splitlines():
+-            if "github.event.comment" in line and "run:" in line:
+-                self.fail(f"comment data in a shell line: {line}")
+-
++    def test_inherited_automation_is_disabled(self):
++        self.assertFalse((ROOT / ".github/workflows/claim-command.yml").exists())
++
+diff --git a/tests/test_overlap_note.py b/tests/test_overlap_note.py
+--- a/tests/test_overlap_note.py
++++ b/tests/test_overlap_note.py
+@@ -219,10 +219,3 @@
+-    def test_workflow_is_safe(self):
+-        text = (ROOT / ".github/workflows/overlap-note.yml").read_text()
+-        run_lines = [l.strip() for l in text.splitlines() if l.strip().startswith("run:")]
+-        self.assertEqual(run_lines, ["run: python3 tools/ci/overlap_note.py event"])
+-        for needed in ("pull_request_target", "ref: main", "persist-credentials: false", "filter: blob:none",
+-                       "sparse-checkout: |\n            tools/ci/overlap_note.py\n          sparse-checkout-cone-mode"):
+-            self.assertIn(needed, text)
+-        for bad in ("contents: write", "issues: write", "head.sha", "head.ref", "github.event.pull_request.body"):
+-            self.assertNotIn(bad, text)
+-
++    def test_inherited_automation_is_disabled(self):
++        self.assertFalse((ROOT / ".github/workflows/overlap-note.yml").exists())
++
+diff --git a/tests/test_pr_labels.py b/tests/test_pr_labels.py
+--- a/tests/test_pr_labels.py
++++ b/tests/test_pr_labels.py
+@@ -240,16 +240,3 @@
+-    def test_workflow_is_safe(self):
+-        text = (ROOT / ".github/workflows/pr-labels.yml").read_text()
+-        run_lines = [l.strip() for l in text.splitlines() if l.strip().startswith("run:")]
+-        self.assertEqual(run_lines, ["run: python3 tools/ci/pr_labels.py event"])
+-        self.assertIn("pull_request_target", text)
+-        self.assertIn("ref: main", text)
+-        self.assertIn("persist-credentials: false", text)
+-        # Two pushes in a row run one after the other (one size label); edits run alone.
+-        self.assertIn("group: pr-labels-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && "
+-                      "github.run_id || 'files' }}"
+-                      "\n      cancel-in-progress: false", text)
+-        for bad in ("contents: write", "issues: write", "head.sha", "head.ref", "github.event.pull_request.body"):
+-            self.assertNotIn(bad, text)
+-        # The checkout fetches the script alone.
+-        self.assertIn("sparse-checkout: |\n            tools/ci/pr_labels.py\n          sparse-checkout-cone-mode", text)
+-
++    def test_inherited_automation_is_disabled(self):
++        self.assertFalse((ROOT / ".github/workflows/pr-labels.yml").exists())
++
+diff --git a/tests/test_triage_command.py b/tests/test_triage_command.py
+--- a/tests/test_triage_command.py
++++ b/tests/test_triage_command.py
+@@ -279,10 +279,3 @@
+-    def test_workflow_is_safe(self):
+-        text = (ROOT / ".github/workflows/triage-command.yml").read_text()
+-        run_lines = [l for l in text.splitlines() if l.strip().startswith("run:")]
+-        self.assertEqual(run_lines, ["        run: python3 tools/ci/triage_command.py command"])
+-        self.assertIn("persist-credentials: false", text)
+-        self.assertNotIn("pull_request_target", text)
+-        for perm in ("issues: write", "pull-requests: write", "contents: read"):
+-            self.assertIn(perm, text)
+-        self.assertNotIn("contents: write", text)
+-
++    def test_inherited_automation_is_disabled(self):
++        self.assertFalse((ROOT / ".github/workflows/triage-command.yml").exists())
++
 '''
 SOURCE_EDITS = re.sub(r"(?m)^~$", " ", SOURCE_EDITS)
 if __name__ == "__main__":

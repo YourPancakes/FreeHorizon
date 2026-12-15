@@ -276,15 +276,8 @@ class ApiEncodingTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_workflow_is_safe(self):
-        text = (ROOT / ".github/workflows/triage-command.yml").read_text()
-        run_lines = [l for l in text.splitlines() if l.strip().startswith("run:")]
-        self.assertEqual(run_lines, ["        run: python3 tools/ci/triage_command.py command"])
-        self.assertIn("persist-credentials: false", text)
-        self.assertNotIn("pull_request_target", text)
-        for perm in ("issues: write", "pull-requests: write", "contents: read"):
-            self.assertIn(perm, text)
-        self.assertNotIn("contents: write", text)
+    def test_inherited_automation_is_disabled(self):
+        self.assertFalse((ROOT / ".github/workflows/triage-command.yml").exists())
 
 
 if __name__ == "__main__":

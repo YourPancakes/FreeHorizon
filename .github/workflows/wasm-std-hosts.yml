@@ -3,17 +3,8 @@ name: wasm std hosts
 # symbol name, wherever its author built the mod (#18261). This builds the std member with the pull request's tool on
 # Linux and on Windows, as game-build.yml does, and fails when their imported or exported names differ.
 on:
-  pull_request:
-    paths:
-      - 'crates/cargo-horizon-mod/**'
-      - 'crates/horizon-mod-wasm/**'
-      - 'tools/ci/rust-version'
-      - 'tools/ci/wasm_names.py'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.cargo/**'
-      - '.github/workflows/game-build.yml'
-      - '.github/workflows/wasm-std-hosts.yml'
+  workflow_dispatch:
+
 permissions:
   contents: read
 jobs:

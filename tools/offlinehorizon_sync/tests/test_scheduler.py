@@ -39,6 +39,25 @@ class WatcherTests(unittest.TestCase):
         enabled.start()
         self.addCleanup(enabled.stop)
 
+    def test_default_invocation_never_reads_token_or_runs_a_cycle(self):
+        with (
+            mock.patch.object(sys, "argv", ["scheduler.py"]),
+            mock.patch.object(scheduler, "sync_token") as token,
+            mock.patch.object(scheduler, "cycle") as cycle,
+        ):
+            scheduler.main()
+            token.assert_not_called()
+            cycle.assert_not_called()
+
+    def test_explicit_once_runs_exactly_one_cycle(self):
+        with (
+            mock.patch.object(sys, "argv", ["scheduler.py", "--once"]),
+            mock.patch.object(scheduler, "sync_token", return_value="token"),
+            mock.patch.object(scheduler, "cycle") as cycle,
+        ):
+            scheduler.main()
+            cycle.assert_called_once_with("token")
+
     def test_disabled_does_not_query_upstream_or_change_state(self):
         with mock.patch.dict(scheduler.os.environ, {"SYNC_PUBLISH": "0"}), mock.patch.object(
             scheduler, "latest_green_upstream_sha"

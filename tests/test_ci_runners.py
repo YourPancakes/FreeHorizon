@@ -223,10 +223,8 @@ class HostedParityTests(unittest.TestCase):
         # Sealing comes after the harnesses: on main only, whose code it is.
         self.assertGreater(self.names.index("Seal for the caches"), self.names.index("The shard's harnesses"))
         self.assertIn("needs.plan.outputs.saves == 'true'", self.step("Seal for the caches")["if"])
-        # Pushes to main and hand starts; never a pull request's event, which would run another's code beside the
-        # secrets (pull_request_target reports main's ref).
-        self.assertEqual(set(self.workflow[True]), {"workflow_dispatch", "push"})
-        self.assertEqual(self.workflow[True]["push"], {"branches": ["main"]})
+        # Only hand starts in FreeHorizon; never an automatic event that could run another's code beside secrets.
+        self.assertEqual(set(self.workflow[True]), {"workflow_dispatch"})
         # The default branch's commit, resolved in the plan job, where no cache entry is restored.
         trusted = self.step("The commit of the trusted scripts", self.plan)
         self.assertEqual(trusted["env"]["DEFAULT"], "${{ github.event.repository.default_branch }}")

@@ -1,6 +1,6 @@
 name: FreeHorizon upstream sync
 
-# Manual fallback only. The VPS watcher checks fully green upstream commits every 120s.
+# Manual synchronization only; no scheduled or push-triggered runs.
 # Never push a synchronised, untested fork snapshot into main.
 on:
   workflow_dispatch:
@@ -75,7 +75,15 @@ jobs:
           if [[ "$status" == candidate_pushed || "$status" == candidate_exists ]]; then
             branch=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["branch"])' "$RUNNER_TEMP/offlinehorizon-candidate.json")
             [[ "$branch" =~ ^offlinehorizon/candidate/[0-9a-f]{40}-[0-9a-f]{12}(-[0-9a-f]{12})?$ ]] || exit 1
-            gh workflow run offline-game.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+            commit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$RUNNER_TEMP/offlinehorizon-candidate.json")
+            [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            existing=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/offline-game.yml/runs" -f branch="$branch" -f event=workflow_dispatch -f head_sha="$commit" -f per_page=1 --jq .total_count)
+            [[ "$existing" =~ ^[0-9]+$ ]] || exit 1
+            if [[ "$existing" == 0 ]]; then
+              gh workflow run offline-game.yml --repo "$GITHUB_REPOSITORY" --ref "$branch" -f confirmation=build
+            else
+              echo "Candidate already has a workflow run; use GitHub Actions to retry manually."
+            fi
           else
             echo "No new candidate to build: $status"
           fi

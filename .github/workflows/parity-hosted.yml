@@ -8,8 +8,6 @@ name: parity-hosted
 # Started by hand: gh workflow run parity-hosted.yml --ref <branch> -f harnesses="food light" (or -f base=<commit>,
 # or -f full=true).
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       harnesses:
@@ -28,6 +26,7 @@ on:
 # stays, so each finished run is followed by one for the newest main. A hand-started run has a group of its own and
 # never displaces one of main's. A dispatch's event carries `inputs`, a push's does not (an event-name comparison in
 # an expression is kept out of this file: see the gate in the plan job).
+
 concurrency:
   group: ${{ github.event.inputs && format('parity-hosted-dispatch-{0}', github.run_id) || 'parity-hosted-main' }}
   cancel-in-progress: false

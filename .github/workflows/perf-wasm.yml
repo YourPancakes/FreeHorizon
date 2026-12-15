@@ -1,26 +1,6 @@
 name: perf-wasm
 # The site consumes this reader bundle from horizon-rust/horizon-site.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'crates/horizon-perf/**'
-      - 'crates/horizon-perf-format/**'
-      - 'crates/horizon-bench/**'
-      - 'xtask/**'
-      - 'Cargo.lock'
-      - 'Cargo.toml'
-      - '.github/workflows/perf-wasm.yml'
-  pull_request:
-    types: [opened, synchronize, reopened]
-    paths:
-      - 'crates/horizon-perf/**'
-      - 'crates/horizon-perf-format/**'
-      - 'crates/horizon-bench/**'
-      - 'xtask/**'
-      - 'Cargo.lock'
-      - 'Cargo.toml'
-      - '.github/workflows/perf-wasm.yml'
   workflow_dispatch:
 
 permissions:

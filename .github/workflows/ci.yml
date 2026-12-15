@@ -8,17 +8,6 @@ name: checks
 # request runs it only when a maintainer adds the run-parity label (.github/workflows/run-parity.yml), so labels
 # never start this workflow. See docs/release-flow.md.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened]
-  # The merge queue: main plus the queued pull requests ahead, checked as main's pushes are (the whole workspace, the
-  # launcher). verify is the check the queue waits for; parity and the pull request's crate selection skip it.
-  merge_group:
-    types: [checks_requested]
-  # A maintainer's try run of any branch here, without a pull request (docs/ci-runners.md#try-runs):
-  # `gh workflow run checks --ref <branch>` runs verify's parts on main's disks, which it never saves; the inputs add
-  # the jobs below that run by hand only. A fork cannot start it: dispatching takes write access to this repository.
   workflow_dispatch:
     inputs:
       windows:
@@ -33,6 +22,7 @@ on:
         description: Also run the JFR analysis on the Linux game runner
         type: boolean
         default: false
+
 permissions:
   contents: read
   # The push run asks whether the merge queue's run of the same commit passed (the `queued` steps).
