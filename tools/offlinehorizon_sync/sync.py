@@ -5341,6 +5341,222 @@ diff --git a/launcher/src/heads.rs b/launcher/src/heads.rs
              if let Some(face) = std::fs::read(&file)
                  .ok()
 """
+SOURCE_EDITS += r'''diff --git a/.github/workflows/pack-bench.yml b/.github/workflows/pack-bench.yml
+index d7e1f36..fd5f619 100644
+--- a/.github/workflows/pack-bench.yml
++++ b/.github/workflows/pack-bench.yml
+@@ -2,7 +2,7 @@ name: pack load bench
+ # How long resource packs take to load: crates/horizon-client-render/examples/pack_load_bench.rs on generated packs
+ # (no game files), on the branch and then on `base` with the branch's copy of the bench, on the same runner, so a pull
+ # request can show its numbers next to main's. Started by hand, or by a push to a `pack-bench/*` branch (a fork can't
+-# start a workflow its main lacks), against horizon-rust/horizon's main.
++# start a workflow its main lacks), against the current repository's main.
+ on:
+   push:
+     branches: ['pack-bench/**']
+@@ -53,7 +53,7 @@ jobs:
+             echo "::error::base must be one ref or commit SHA"
+             exit 1
+           fi
+-          git fetch --no-tags -- https://github.com/horizon-rust/horizon.git "$BASE"
++          git fetch --no-tags -- origin "$BASE"
+           [ "$(wc -l < "$(git rev-parse --git-path FETCH_HEAD)")" -eq 1 ]
+           base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+           saves=false
+diff --git a/.github/workflows/runner-watch.yml b/.github/workflows/runner-watch.yml
+index 9eb6447..49126f9 100644
+--- a/.github/workflows/runner-watch.yml
++++ b/.github/workflows/runner-watch.yml
+@@ -31,4 +31,4 @@ jobs:
+       - name: Jobs waiting for a self-hosted runner
+         env:
+           GH_TOKEN: ${{ github.token }}
+-        run: python3 tools/ci/runner_watch.py ${{ inputs.dry_run && '--dry-run' || '' }}
++        run: python3 tools/ci/runner_watch.py --repo "$GITHUB_REPOSITORY" ${{ inputs.dry_run && '--dry-run' || '' }}
+diff --git a/tests/test_cache_saves.py b/tests/test_cache_saves.py
+index f1973d8..3f9986d 100644
+--- a/tests/test_cache_saves.py
++++ b/tests/test_cache_saves.py
+@@ -127,8 +127,6 @@ class PackBenchCacheTests(unittest.TestCase):
+     """A dispatch from main may compare with any base, a pull request's head too; only a run whose base is main's own
+     commit of the run saves the Rust cache."""
+~
+-    URL = "https://github.com/horizon-rust/horizon.git"
+-
+     def setUp(self):
+         self.job = yaml.safe_load((WORKFLOWS / "pack-bench.yml").read_text())["jobs"]["bench"]
+         self.gate = step(self.job, "gate")
+@@ -154,8 +152,7 @@ class PackBenchCacheTests(unittest.TestCase):
+     def run_gate(self, repo, ref, sha, base, check=True):
+         out = Path(repo) / "out"
+         out.write_text("")
+-        script = self.gate["run"].replace(self.URL, repo)
+-        self.assertNotEqual(script, self.gate["run"])
++        script = self.gate["run"]
+         env = dict(os.environ, REF=ref, BASE=base, GITHUB_SHA=sha, GITHUB_OUTPUT=str(out))
+         done = subprocess.run([BASH, "-c", script], cwd=Path(repo) / "clone", env=env, check=check,
+                               capture_output=True)
+diff --git a/tests/test_runner_watch.py b/tests/test_runner_watch.py
+index 68da7c5..06ccb24 100644
+--- a/tests/test_runner_watch.py
++++ b/tests/test_runner_watch.py
+@@ -1,5 +1,6 @@
+ import datetime as dt
+ import json
++import os
+ from pathlib import Path
+ import sys
+ import unittest
+@@ -12,6 +13,7 @@ NOW = dt.datetime(2026, 11, 10, 12, 0, tzinfo=dt.timezone.utc)
+ LIGHT = ["self-hosted", "linux", "horizon-light"]
+ GAME = ["self-hosted", "linux", "horizon-game"]
+ MAC_NIGHTLY = ["self-hosted", "macOS", "horizon-nightly"]
++REPO = "YourPancakes/FreeHorizon"
+~
+~
+ def job(labels, hours_ago, status="queued", name="j"):
+@@ -37,19 +39,20 @@ class WaitingJobs(unittest.TestCase):
+ class Plan(unittest.TestCase):
+     def test_opens_once_then_updates_then_closes(self):
+         waiting = rw.waiting_jobs([job(LIGHT, 3), job(LIGHT, 5, name="claim"), job(MAC_NIGHTLY, 4)], NOW, 2)
+-        action, text = rw.plan(waiting, None, NOW)
++        action, text = rw.plan(waiting, None, NOW, REPO)
+         self.assertEqual(action, "open")
+         self.assertIn("| `horizon-light` | 2 | 5 h | [claim](https://x/claim) |", text)
+         self.assertIn("SELF_HOSTED_CI", text)  # the fix for the light pool is named
+         self.assertIn("no Nightly is published", text)  # and what the Mac pool stops
+         self.assertNotIn("parity job waits", text)  # pools with nothing waiting are left out
+-        self.assertEqual(rw.plan(waiting, 42, NOW)[0], "update")
+-        self.assertEqual(rw.plan([], 42, NOW)[0], "close")
+-        self.assertEqual(rw.plan([], None, NOW), (None, ""))
++        self.assertIn(f"https://github.com/{REPO}/blob/main/docs/operations.md", text)
++        self.assertEqual(rw.plan(waiting, 42, NOW, REPO)[0], "update")
++        self.assertEqual(rw.plan([], 42, NOW, REPO)[0], "close")
++        self.assertEqual(rw.plan([], None, NOW, REPO), (None, ""))
+~
+     def test_an_unknown_label_set_is_still_reported_by_its_labels(self):
+         waiting = rw.waiting_jobs([job(["self-hosted", "gpu-box"], 3)], NOW, 2)
+-        self.assertIn("| `gpu-box` | 1 |", rw.plan(waiting, None, NOW)[1])
++        self.assertIn("| `gpu-box` | 1 |", rw.plan(waiting, None, NOW, REPO)[1])
+~
+~
+ class AllJobs(unittest.TestCase):
+@@ -74,5 +77,43 @@ class AllJobs(unittest.TestCase):
+         self.assertTrue(all("--paginate" in call for call in calls))
+~
+~
++class RepositoryScope(unittest.TestCase):
++    def test_ci_reads_and_writes_only_the_current_repository(self):
++        queued = job(LIGHT, 3)
++        queued["created_at"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=3)).isoformat()
++        queued["html_url"] = f"https://github.com/{REPO}/actions/runs/1/job/2"
++        for existing, jobs, action in ((None, [queued], "create"), (42, [queued], "edit"),
++                                       (42, [], "close")):
++            with self.subTest(action=action):
++                def fake_gh(*args):
++                    if args[0] == "api":
++                        self.assertTrue(args[3].startswith(f"repos/{REPO}/actions/runs"))
++                        if "/jobs?" in args[3]:
++                            return json.dumps([{"jobs": jobs}])
++                        return json.dumps([{"workflow_runs": [{"id": 1}] if "status=queued" in args[3] else []}])
++                    self.assertEqual(args[args.index("--repo") + 1], REPO)
++                    if args[:2] == ("issue", "list"):
++                        return json.dumps([{"number": existing, "title": rw.TITLE}] if existing else [])
++                    self.assertEqual(args[:2], ("issue", action))
++                    if action != "close":
++                        self.assertIn(f"https://github.com/{REPO}/blob/main/docs/operations.md", args[-1])
++                    return ""
++
++                with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}), \
++                        mock.patch.object(sys, "argv", ["runner_watch.py"]), \
++                        mock.patch.object(rw, "gh", side_effect=fake_gh) as gh:
++                    self.assertEqual(rw.main(), 0)
++                    self.assertEqual(gh.call_args.args[:2], ("issue", action))
++
++    def test_missing_or_conflicting_repository_fails_before_network(self):
++        for env, args in (({}, []), ({"GITHUB_REPOSITORY": REPO}, ["--repo", "other/project"])):
++            with self.subTest(env=env, args=args), mock.patch.dict(os.environ, env, clear=True), \
++                    mock.patch.object(sys, "argv", ["runner_watch.py", *args]), mock.patch.object(rw, "gh") as gh:
++                with self.assertRaises(SystemExit) as exc:
++                    rw.main()
++                self.assertEqual(exc.exception.code, 2)
++                gh.assert_not_called()
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tools/ci/runner_watch.py b/tools/ci/runner_watch.py
+index f37f687..52b55e0 100644
+--- a/tools/ci/runner_watch.py
++++ b/tools/ci/runner_watch.py
+@@ -17,13 +17,13 @@ runs on GitHub's own runners even when every self-hosted one is gone.
+ import argparse
+ import datetime as dt
+ import json
++import os
+ from pathlib import Path
+ import subprocess
+ import sys
+~
+ ROOT = Path(__file__).resolve().parents[2]
+ TITLE = "CI: self-hosted runners are not taking jobs"
+-GUIDE = "https://github.com/horizon-rust/horizon/blob/main/docs/operations.md#self-hosted-runners-are-offline"
+~
+ # What stops while no runner with this label takes jobs, and what the Team does meanwhile. A job asks for a set of
+ # labels; the first of these it asks for names it.
+@@ -75,7 +75,7 @@ def pool(labels):
+                 ", ".join(label for label in labels if label != "self-hosted"))
+~
+~
+-def body(waiting, now):
++def body(waiting, now, repo):
+     pools = {}
+     for job in waiting:
+         pools.setdefault(pool(job["labels"]), []).append(job)
+@@ -91,15 +91,16 @@ def body(waiting, now):
+     for label, effect, action in EFFECTS:
+         if label in pools:
+             lines.append(f"- `{label}`: {effect} {action}")
+-    lines += ["", f"The whole procedure: [docs/operations.md]({GUIDE}). This issue closes itself when no job "
++    guide = f"https://github.com/{repo}/blob/main/docs/operations.md#self-hosted-runners-are-offline"
++    lines += ["", f"The whole procedure: [docs/operations.md]({guide}). This issue closes itself when no job "
+                   "waits any more."]
+     return "\n".join(lines) + "\n"
+~
+~
+-def plan(waiting, issue, now):
++def plan(waiting, issue, now, repo):
+     """(action, text): open, update or close the issue, or nothing. issue: the open issue's number or None."""
+     if waiting:
+-        return ("update" if issue else "open"), body(waiting, now)
++        return ("update" if issue else "open"), body(waiting, now, repo)
+     if issue:
+         return "close", "🤖 Agent: no job waits for a self-hosted runner any more: closing."
+     return None, ""
+@@ -131,15 +132,20 @@ def open_issue(repo):
+~
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+-    parser.add_argument("--repo", default="horizon-rust/horizon")
++    current_repo = os.environ.get("GITHUB_REPOSITORY")
++    parser.add_argument("--repo", default=current_repo, help="repository (defaults to GITHUB_REPOSITORY)")
+     parser.add_argument("--hours", type=float, default=2.0, help="how long a job may wait before it counts")
+     parser.add_argument("--dry-run", action="store_true", help="print what it would do, change nothing")
+     args = parser.parse_args()
++    if not args.repo:
++        parser.error("--repo is required outside GitHub Actions")
++    if current_repo and args.repo.casefold() != current_repo.casefold():
++        parser.error("--repo must match GITHUB_REPOSITORY in GitHub Actions")
+     now = dt.datetime.now(dt.timezone.utc)
+     since = (now - dt.timedelta(days=2)).strftime("%Y-%m-%d")
+     waiting = waiting_jobs(all_jobs(args.repo, since), now, args.hours)
+     issue = open_issue(args.repo)
+-    action, text = plan(waiting, issue, now)
++    action, text = plan(waiting, issue, now, args.repo)
+     print(f"{len(waiting)} job(s) waiting over {args.hours:g} h for a self-hosted runner; issue: {issue}; "
+           f"action: {action}")
+     if args.dry_run or action is None:
+'''
 SOURCE_EDITS = re.sub(r"(?m)^~$", " ", SOURCE_EDITS)
 if __name__ == "__main__":
     raise SystemExit(main())

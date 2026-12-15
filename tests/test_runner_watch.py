@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -12,6 +13,7 @@ NOW = dt.datetime(2026, 11, 10, 12, 0, tzinfo=dt.timezone.utc)
 LIGHT = ["self-hosted", "linux", "horizon-light"]
 GAME = ["self-hosted", "linux", "horizon-game"]
 MAC_NIGHTLY = ["self-hosted", "macOS", "horizon-nightly"]
+REPO = "YourPancakes/FreeHorizon"
 
 
 def job(labels, hours_ago, status="queued", name="j"):
@@ -37,19 +39,20 @@ class WaitingJobs(unittest.TestCase):
 class Plan(unittest.TestCase):
     def test_opens_once_then_updates_then_closes(self):
         waiting = rw.waiting_jobs([job(LIGHT, 3), job(LIGHT, 5, name="claim"), job(MAC_NIGHTLY, 4)], NOW, 2)
-        action, text = rw.plan(waiting, None, NOW)
+        action, text = rw.plan(waiting, None, NOW, REPO)
         self.assertEqual(action, "open")
         self.assertIn("| `horizon-light` | 2 | 5 h | [claim](https://x/claim) |", text)
         self.assertIn("SELF_HOSTED_CI", text)  # the fix for the light pool is named
         self.assertIn("no Nightly is published", text)  # and what the Mac pool stops
         self.assertNotIn("parity job waits", text)  # pools with nothing waiting are left out
-        self.assertEqual(rw.plan(waiting, 42, NOW)[0], "update")
-        self.assertEqual(rw.plan([], 42, NOW)[0], "close")
-        self.assertEqual(rw.plan([], None, NOW), (None, ""))
+        self.assertIn(f"https://github.com/{REPO}/blob/main/docs/operations.md", text)
+        self.assertEqual(rw.plan(waiting, 42, NOW, REPO)[0], "update")
+        self.assertEqual(rw.plan([], 42, NOW, REPO)[0], "close")
+        self.assertEqual(rw.plan([], None, NOW, REPO), (None, ""))
 
     def test_an_unknown_label_set_is_still_reported_by_its_labels(self):
         waiting = rw.waiting_jobs([job(["self-hosted", "gpu-box"], 3)], NOW, 2)
-        self.assertIn("| `gpu-box` | 1 |", rw.plan(waiting, None, NOW)[1])
+        self.assertIn("| `gpu-box` | 1 |", rw.plan(waiting, None, NOW, REPO)[1])
 
 
 class AllJobs(unittest.TestCase):
@@ -72,6 +75,44 @@ class AllJobs(unittest.TestCase):
         with mock.patch.object(rw, "gh", fake_gh):
             self.assertEqual([job["id"] for job in rw.all_jobs("o/r", "2026-11-15")], [11, 12, 21, 31])
         self.assertTrue(all("--paginate" in call for call in calls))
+
+
+class RepositoryScope(unittest.TestCase):
+    def test_ci_reads_and_writes_only_the_current_repository(self):
+        queued = job(LIGHT, 3)
+        queued["created_at"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=3)).isoformat()
+        queued["html_url"] = f"https://github.com/{REPO}/actions/runs/1/job/2"
+        for existing, jobs, action in ((None, [queued], "create"), (42, [queued], "edit"),
+                                       (42, [], "close")):
+            with self.subTest(action=action):
+                def fake_gh(*args):
+                    if args[0] == "api":
+                        self.assertTrue(args[3].startswith(f"repos/{REPO}/actions/runs"))
+                        if "/jobs?" in args[3]:
+                            return json.dumps([{"jobs": jobs}])
+                        return json.dumps([{"workflow_runs": [{"id": 1}] if "status=queued" in args[3] else []}])
+                    self.assertEqual(args[args.index("--repo") + 1], REPO)
+                    if args[:2] == ("issue", "list"):
+                        return json.dumps([{"number": existing, "title": rw.TITLE}] if existing else [])
+                    self.assertEqual(args[:2], ("issue", action))
+                    if action != "close":
+                        self.assertIn(f"https://github.com/{REPO}/blob/main/docs/operations.md", args[-1])
+                    return ""
+
+                with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}), \
+                        mock.patch.object(sys, "argv", ["runner_watch.py"]), \
+                        mock.patch.object(rw, "gh", side_effect=fake_gh) as gh:
+                    self.assertEqual(rw.main(), 0)
+                    self.assertEqual(gh.call_args.args[:2], ("issue", action))
+
+    def test_missing_or_conflicting_repository_fails_before_network(self):
+        for env, args in (({}, []), ({"GITHUB_REPOSITORY": REPO}, ["--repo", "other/project"])):
+            with self.subTest(env=env, args=args), mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(sys, "argv", ["runner_watch.py", *args]), mock.patch.object(rw, "gh") as gh:
+                with self.assertRaises(SystemExit) as exc:
+                    rw.main()
+                self.assertEqual(exc.exception.code, 2)
+                gh.assert_not_called()
 
 
 if __name__ == "__main__":

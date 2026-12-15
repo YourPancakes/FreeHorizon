@@ -2,7 +2,7 @@ name: pack load bench
 # How long resource packs take to load: crates/horizon-client-render/examples/pack_load_bench.rs on generated packs
 # (no game files), on the branch and then on `base` with the branch's copy of the bench, on the same runner, so a pull
 # request can show its numbers next to main's. Started by hand, or by a push to a `pack-bench/*` branch (a fork can't
-# start a workflow its main lacks), against horizon-rust/horizon's main.
+# start a workflow its main lacks), against the current repository's main.
 on:
   push:
     branches: ['pack-bench/**']
@@ -53,7 +53,7 @@ jobs:
             echo "::error::base must be one ref or commit SHA"
             exit 1
           fi
-          git fetch --no-tags -- https://github.com/horizon-rust/horizon.git "$BASE"
+          git fetch --no-tags -- origin "$BASE"
           [ "$(wc -l < "$(git rev-parse --git-path FETCH_HEAD)")" -eq 1 ]
           base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
           saves=false

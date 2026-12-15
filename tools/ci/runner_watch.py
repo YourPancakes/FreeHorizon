@@ -17,13 +17,13 @@ runs on GitHub's own runners even when every self-hosted one is gone.
 import argparse
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 TITLE = "CI: self-hosted runners are not taking jobs"
-GUIDE = "https://github.com/horizon-rust/horizon/blob/main/docs/operations.md#self-hosted-runners-are-offline"
 
 # What stops while no runner with this label takes jobs, and what the Team does meanwhile. A job asks for a set of
 # labels; the first of these it asks for names it.
@@ -75,7 +75,7 @@ def pool(labels):
                 ", ".join(label for label in labels if label != "self-hosted"))
 
 
-def body(waiting, now):
+def body(waiting, now, repo):
     pools = {}
     for job in waiting:
         pools.setdefault(pool(job["labels"]), []).append(job)
@@ -91,15 +91,16 @@ def body(waiting, now):
     for label, effect, action in EFFECTS:
         if label in pools:
             lines.append(f"- `{label}`: {effect} {action}")
-    lines += ["", f"The whole procedure: [docs/operations.md]({GUIDE}). This issue closes itself when no job "
+    guide = f"https://github.com/{repo}/blob/main/docs/operations.md#self-hosted-runners-are-offline"
+    lines += ["", f"The whole procedure: [docs/operations.md]({guide}). This issue closes itself when no job "
                   "waits any more."]
     return "\n".join(lines) + "\n"
 
 
-def plan(waiting, issue, now):
+def plan(waiting, issue, now, repo):
     """(action, text): open, update or close the issue, or nothing. issue: the open issue's number or None."""
     if waiting:
-        return ("update" if issue else "open"), body(waiting, now)
+        return ("update" if issue else "open"), body(waiting, now, repo)
     if issue:
         return "close", "🤖 Agent: no job waits for a self-hosted runner any more: closing."
     return None, ""
@@ -131,15 +132,20 @@ def open_issue(repo):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--repo", default="horizon-rust/horizon")
+    current_repo = os.environ.get("GITHUB_REPOSITORY")
+    parser.add_argument("--repo", default=current_repo, help="repository (defaults to GITHUB_REPOSITORY)")
     parser.add_argument("--hours", type=float, default=2.0, help="how long a job may wait before it counts")
     parser.add_argument("--dry-run", action="store_true", help="print what it would do, change nothing")
     args = parser.parse_args()
+    if not args.repo:
+        parser.error("--repo is required outside GitHub Actions")
+    if current_repo and args.repo.casefold() != current_repo.casefold():
+        parser.error("--repo must match GITHUB_REPOSITORY in GitHub Actions")
     now = dt.datetime.now(dt.timezone.utc)
     since = (now - dt.timedelta(days=2)).strftime("%Y-%m-%d")
     waiting = waiting_jobs(all_jobs(args.repo, since), now, args.hours)
     issue = open_issue(args.repo)
-    action, text = plan(waiting, issue, now)
+    action, text = plan(waiting, issue, now, args.repo)
     print(f"{len(waiting)} job(s) waiting over {args.hours:g} h for a self-hosted runner; issue: {issue}; "
           f"action: {action}")
     if args.dry_run or action is None:

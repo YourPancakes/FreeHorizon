@@ -31,4 +31,4 @@ jobs:
       - name: Jobs waiting for a self-hosted runner
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 tools/ci/runner_watch.py ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: python3 tools/ci/runner_watch.py --repo "$GITHUB_REPOSITORY" ${{ inputs.dry_run && '--dry-run' || '' }}
