@@ -127,8 +127,6 @@ class PackBenchCacheTests(unittest.TestCase):
     """A dispatch from main may compare with any base, a pull request's head too; only a run whose base is main's own
     commit of the run saves the Rust cache."""
 
-    URL = "https://github.com/horizon-rust/horizon.git"
-
     def setUp(self):
         self.job = yaml.safe_load((WORKFLOWS / "pack-bench.yml").read_text())["jobs"]["bench"]
         self.gate = step(self.job, "gate")
@@ -154,8 +152,7 @@ class PackBenchCacheTests(unittest.TestCase):
     def run_gate(self, repo, ref, sha, base, check=True):
         out = Path(repo) / "out"
         out.write_text("")
-        script = self.gate["run"].replace(self.URL, repo)
-        self.assertNotEqual(script, self.gate["run"])
+        script = self.gate["run"]
         env = dict(os.environ, REF=ref, BASE=base, GITHUB_SHA=sha, GITHUB_OUTPUT=str(out))
         done = subprocess.run([BASH, "-c", script], cwd=Path(repo) / "clone", env=env, check=check,
                               capture_output=True)

@@ -63,3 +63,8 @@ tools/offlinehorizon_sync/tests/test_scheduler.py
 tools/offlinehorizon_sync/tests/test_release_guard.py
 launcher/src/developer_offline.rs
 launcher/src/nightly.rs
+.github/workflows/pack-bench.yml
+.github/workflows/runner-watch.yml
+tests/test_cache_saves.py
+tests/test_runner_watch.py
+tools/ci/runner_watch.py
