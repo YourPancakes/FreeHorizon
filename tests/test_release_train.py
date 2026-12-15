@@ -1,7 +1,4 @@
 import datetime as dt
-import os
-import subprocess
-import sys
 import textwrap
 import tomllib
 from pathlib import Path
@@ -10,10 +7,6 @@ import unittest
 from unittest import mock
 
 from tools import release_train as train
-
-sys.path.insert(0, str(train.ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
-import yaml  # noqa: E402
-
 
 def owning_workspace(folder):
     """The manifest of the workspace a package belongs to: the nearest Cargo.toml at or above it with [workspace]."""
@@ -227,45 +220,6 @@ class ReleaseTrainTests(unittest.TestCase):
                 write(f"crates/{name}", f'[package]\nname = "{name}"\n')
             self.assertEqual({folder.relative_to(root).as_posix() for folder in path_closure(root / "app")},
                              {"app", "crates/middle", "crates/inherited", "crates/test-only"})
-
-    def test_the_launcher_workflow_runs_for_every_launcher_path(self):
-        workflow = yaml.safe_load((train.ROOT / ".github/workflows/launcher.yml").read_text(encoding="utf-8"))
-        triggers = workflow.get("on", workflow.get(True))
-        self.assertEqual(set(triggers["push"]["paths"]),
-                         {path + "**" for path in train.LAUNCHER_PATHS} | {".github/workflows/launcher.yml"},
-                         "launcher.yml's push paths must be tools/release_train.py's LAUNCHER_PATHS")
-
-    def test_launcher_decision_shell_fails_closed_and_succeeds_normally(self):
-        workflow = (train.ROOT / ".github/workflows/launcher.yml").read_text()
-        step = workflow.split("      - id: decide\n", 1)[1].split("\n  build:", 1)[0]
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        script = script.replace("${{ steps.mode.outputs.dry_run }}", "true")
-        for status in (23, 0):
-            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                (root / "tools").mkdir()
-                # Execute the workflow's real pipeline with a controlled decision subprocess.
-                (root / "tools/release_train.py").write_text(
-                    "import json, os, sys\n"
-                    f"sys.exit({status})\n" if status else
-                    "import json, os\n"
-                    "print(json.dumps({'reason': 'ready', 'tag': 'launcher@0.2.0'}))\n"
-                    "with open(os.environ['GITHUB_OUTPUT'], 'a') as out:\n"
-                    "    out.write('tag=launcher@0.2.0\\n')\n")
-                output = root / "output"
-                output.touch()
-                result = subprocess.run(["bash", "-e", "-c", script], cwd=root, capture_output=True,
-                                        text=True, env={**os.environ, "GITHUB_OUTPUT": str(output),
-                                        "GITHUB_STEP_SUMMARY": str(root / "summary"), "GITHUB_SHA": "head",
-                                        "HEAD_SHA": "head", "FORCE": ""})
-                if status:
-                    self.assertEqual(result.returncode, status, result.stderr)
-                    self.assertEqual(output.read_text(), "")
-                    self.assertFalse((root / "summary").exists())
-                else:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(output.read_text(),
-                                     "tag=launcher@0.2.0\nversion=0.2.0\nrelease=true\nhead=head\n")
 
     def test_player_facing_paths(self):
         exporters = {"mods/horizon/src/test/java/dev/horizonlab/parity/VanillaMobDataExporter.java"}

@@ -52,7 +52,7 @@ jobs:
           persist-credentials: false
           # Keeps .local/ (parity state, probe builds, the previous audit) and target/.
           clean: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
         if: steps.when.outputs.run == 'true'
       - name: Tools from the runner
         if: steps.when.outputs.run == 'true'

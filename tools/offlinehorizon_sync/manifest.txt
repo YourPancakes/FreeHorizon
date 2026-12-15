@@ -68,3 +68,6 @@ launcher/src/nightly.rs
 tests/test_cache_saves.py
 tests/test_runner_watch.py
 tools/ci/runner_watch.py
+tests/test_launcher_workflow.py
+tests/test_launcher_verification.py
+tests/test_release_train.py

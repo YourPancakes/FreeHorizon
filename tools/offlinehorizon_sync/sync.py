@@ -1222,6 +1222,8 @@ def prepare_official_source(repo: Path, fork_head: str, latest: str, env: dict,
         ".github/workflows/launcher.yml",
         ".github/workflows/offline-game.yml",
         ".github/workflows/offline-upstream-sync.yml",
+        "tests/test_launcher_workflow.py",
+        "tests/test_launcher_verification.py",
         "tools/offlinehorizon_sync",
     ):
         git(repo, "checkout", fork_head, "--", path, env=env)
@@ -1938,7 +1940,7 @@ index 7666ae9df0419c22c48f05b8c40b5ca5c380e3a5..c1ca5e7fce9299a2ea7a7482a6c6da68
            # Keeps .local/ (parity state, probe builds, the previous audit) and target/.
            clean: false
 -      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
-+      - uses: dtolnay/rust-toolchain@stable
++      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
          if: steps.when.outputs.run == 'true'
 -        with:
 -          toolchain: stable
@@ -5373,6 +5375,24 @@ diff --git a/tests/test_cache_saves.py b/tests/test_cache_saves.py
 index f1973d8..3f9986d 100644
 --- a/tests/test_cache_saves.py
 +++ b/tests/test_cache_saves.py
+@@ -89,5 +89,2 @@
+         "game-build.yml build",
+-        # The commit is the run's own (a push, a dry run) or main's newest one with green checks
+-        # (release_train.py green_main_head, from main's push runs).
+-        "launcher.yml build",
+         # The head is the plan's checkout of the run's own commit; saves only on main: pinned by
+@@ -121,6 +118,7 @@
+-    def test_the_launcher_builds_the_runs_own_commit_or_mains(self):
+-        decide = yaml.safe_load((WORKFLOWS / "launcher.yml").read_text())["jobs"]["decide"]
+-        own = "${{ (github.event_name == 'push' || steps.mode.outputs.dry_run == 'true') && github.sha || '' }}"
+-        self.assertEqual(step(decide, "decide")["env"]["HEAD_SHA"], own)
++    def test_the_launcher_diagnostic_checks_out_only_its_own_commit(self):
++        job = yaml.safe_load((WORKFLOWS / "launcher.yml").read_text())["jobs"]["launcher-check"]
++        self.assertTrue(any(action(s) == "actions/checkout" for s in job["steps"]))
++        self.assertFalse(other_code(job))
++
+~
+ class PackBenchCacheTests(unittest.TestCase):
 @@ -127,8 +127,6 @@ class PackBenchCacheTests(unittest.TestCase):
      """A dispatch from main may compare with any base, a pull request's head too; only a run whose base is main's own
      commit of the run saves the Rust cache."""
@@ -5392,6 +5412,79 @@ index f1973d8..3f9986d 100644
          env = dict(os.environ, REF=ref, BASE=base, GITHUB_SHA=sha, GITHUB_OUTPUT=str(out))
          done = subprocess.run([BASH, "-c", script], cwd=Path(repo) / "clone", env=env, check=check,
                                capture_output=True)
+diff --git a/tests/test_release_train.py b/tests/test_release_train.py
+--- a/tests/test_release_train.py
++++ b/tests/test_release_train.py
+@@ -1,17 +1,10 @@
+ import datetime as dt
+-import os
+-import subprocess
+-import sys
+-import textwrap
+-import tomllib
+-from pathlib import Path
+-import tempfile
+-import unittest
+-from unittest import mock
+-
+-from tools import release_train as train
+-
+-sys.path.insert(0, str(train.ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
+-import yaml  # noqa: E402
+-
++import textwrap
++import tomllib
++from pathlib import Path
++import tempfile
++import unittest
++from unittest import mock
++
++from tools import release_train as train
+~
+@@ -228,43 +222,4 @@
+             self.assertEqual({folder.relative_to(root).as_posix() for folder in path_closure(root / "app")},
+                              {"app", "crates/middle", "crates/inherited", "crates/test-only"})
+~
+-    def test_the_launcher_workflow_runs_for_every_launcher_path(self):
+-        workflow = yaml.safe_load((train.ROOT / ".github/workflows/launcher.yml").read_text(encoding="utf-8"))
+-        triggers = workflow.get("on", workflow.get(True))
+-        self.assertEqual(set(triggers["push"]["paths"]),
+-                         {path + "**" for path in train.LAUNCHER_PATHS} | {".github/workflows/launcher.yml"},
+-                         "launcher.yml's push paths must be tools/release_train.py's LAUNCHER_PATHS")
+-
+-    def test_launcher_decision_shell_fails_closed_and_succeeds_normally(self):
+-        workflow = (train.ROOT / ".github/workflows/launcher.yml").read_text()
+-        step = workflow.split("      - id: decide\n", 1)[1].split("\n  build:", 1)[0]
+-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+-        script = script.replace("${{ steps.mode.outputs.dry_run }}", "true")
+-        for status in (23, 0):
+-            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+-                root = Path(tmp)
+-                (root / "tools").mkdir()
+-                # Execute the workflow's real pipeline with a controlled decision subprocess.
+-                (root / "tools/release_train.py").write_text(
+-                    "import json, os, sys\n"
+-                    f"sys.exit({status})\n" if status else
+-                    "import json, os\n"
+-                    "print(json.dumps({'reason': 'ready', 'tag': 'launcher@0.2.0'}))\n"
+-                    "with open(os.environ['GITHUB_OUTPUT'], 'a') as out:\n"
+-                    "    out.write('tag=launcher@0.2.0\\n')\n")
+-                output = root / "output"
+-                output.touch()
+-                result = subprocess.run(["bash", "-e", "-c", script], cwd=root, capture_output=True,
+-                                        text=True, env={**os.environ, "GITHUB_OUTPUT": str(output),
+-                                        "GITHUB_STEP_SUMMARY": str(root / "summary"), "GITHUB_SHA": "head",
+-                                        "HEAD_SHA": "head", "FORCE": ""})
+-                if status:
+-                    self.assertEqual(result.returncode, status, result.stderr)
+-                    self.assertEqual(output.read_text(), "")
+-                    self.assertFalse((root / "summary").exists())
+-                else:
+-                    self.assertEqual(result.returncode, 0, result.stderr)
+-                    self.assertEqual(output.read_text(),
+-                                     "tag=launcher@0.2.0\nversion=0.2.0\nrelease=true\nhead=head\n")
+-
+     def test_player_facing_paths(self):
 diff --git a/tests/test_runner_watch.py b/tests/test_runner_watch.py
 index 68da7c5..06ccb24 100644
 --- a/tests/test_runner_watch.py

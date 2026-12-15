@@ -1,52 +1,76 @@
-"""Execute the launcher publishing verifier's machine-consumed argument contract."""
-import json
+"""Execute the manual launcher compatibility step with isolated Cargo and binary stubs."""
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
+import yaml  # noqa: E402
+
+TEST_FILTERS = (
+    "tags_never_mix",
+    "combined_release_is_used_for_launcher_and_legacy_release_is_older",
+    "launcher_releases_never_fall_back_to_game_repository",
+)
+EXPECTED = [
+    "cargo test --locked --manifest-path launcher/Cargo.toml --lib " + name for name in TEST_FILTERS
+] + [
+    "cargo build --locked --release --manifest-path launcher/Cargo.toml --bin horizon-launcher",
+    "launcher --version",
+]
 
 
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Linux Bash diagnostic step")
 class LauncherVerification(unittest.TestCase):
-    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Linux Bash publishing step")
-    def test_verification_uses_the_publishing_repository(self):
-        workflow = (ROOT / ".github/workflows/launcher.yml").read_text()
-        step = workflow.split("      - name: The signature, checked as launchers check it\n", 1)[1]
-        shell = step.split("        run: |\n", 1)[1]
-        # Read only this run block, not following steps or workflow metadata.
-        lines = []
-        for line in shell.splitlines():
-            if line and not line.startswith("          "):
-                break
-            lines.append(line[10:])
-        shell = "\n".join(lines)
+    def run_diagnostic(self, fail_at=""):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/launcher.yml").read_text(encoding="utf-8"))
+        step = next(s for s in workflow["jobs"]["launcher-check"]["steps"]
+                    if s.get("name") == "Verify unified release routing and version")
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            # Capture the real Bash invocation at the Cargo boundary; no build/signing/network.
             cargo = root / "cargo"
-            cargo.write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
-            cargo.chmod(0o755)
-            (root / "dist").mkdir()
-            (root / "dist/ephemeral.pub").write_text("dry-run-public-key\n")
-            for repository in ("horizon-rust/horizon", "another/fork"):
-                for ephemeral in ("", "yes"):
-                    with self.subTest(repository=repository, ephemeral=ephemeral):
-                        result = subprocess.run(
-                            ["bash", "-e", "-c", shell], cwd=root,
-                            env={**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"],
-                                 "GITHUB_REPOSITORY": repository, "TAG": "launcher@0.2.7",
-                                 "EPHEMERAL": ephemeral},
-                            capture_output=True, text=True, check=True,
-                        )
-                        expected = ["run", "--locked", "--quiet", "-p", "horizon-release-sign",
-                                    "--", "verify", "--repository", repository,
-                                    "--tag", "launcher@0.2.7", "--publishing"]
-                        if ephemeral:
-                            expected += ["--key", "dry-run-public-key"]
-                        self.assertEqual(json.loads(result.stdout), expected + ["dist"])
+            cargo.write_text(
+                '#!/bin/bash\n'
+                'printf "cargo %s\\n" "$*" >> "$CALLS"\n'
+                'if [[ -n "$FAIL_AT" && "$*" == *"$FAIL_AT"* ]]; then exit 23; fi\n',
+                encoding="utf-8",
+            )
+            binary = root / "launcher/target/release/horizon-launcher"
+            binary.parent.mkdir(parents=True)
+            binary.write_text(
+                '#!/bin/bash\n'
+                'printf "launcher %s\\n" "$*" >> "$CALLS"\n'
+                'if [[ "$FAIL_AT" == "--version" ]]; then exit 23; fi\n'
+                'printf "horizon-launcher 0.2.99\\n"\n',
+                encoding="utf-8",
+            )
+            for executable in (cargo, binary):
+                executable.chmod(0o755)
+            calls = root / "calls"
+            calls.touch()
+            result = subprocess.run(
+                ["bash", "-c", step["run"]], cwd=root, capture_output=True, text=True,
+                env={**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                     "CALLS": str(calls), "FAIL_AT": fail_at},
+            )
+            return result, calls.read_text(encoding="utf-8").splitlines()
+
+    def test_all_routing_checks_build_and_version_smoke_run_in_order(self):
+        result, calls = self.run_diagnostic()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, EXPECTED)
+        self.assertEqual(result.stdout.strip(), "horizon-launcher 0.2.99")
+
+    def test_a_failure_stops_the_diagnostic(self):
+        for index, fail_at in enumerate((*TEST_FILTERS, "build --locked", "--version")):
+            with self.subTest(fail_at=fail_at):
+                result, calls = self.run_diagnostic(fail_at)
+                self.assertEqual(result.returncode, 23, result.stderr)
+                self.assertEqual(calls, EXPECTED[:index + 1])
 
 
 if __name__ == "__main__":

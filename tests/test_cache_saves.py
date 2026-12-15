@@ -87,9 +87,6 @@ class CacheSaveTests(unittest.TestCase):
     CLASSIFIED = {
         # Its `ref` is the caller's: saves only when the caller says `trusted` (see the callers' test below).
         "game-build.yml build",
-        # The commit is the run's own (a push, a dry run) or main's newest one with green checks
-        # (release_train.py green_main_head, from main's push runs).
-        "launcher.yml build",
         # The head is the plan's checkout of the run's own commit; saves only on main: pinned by
         # tests/test_ci_runners.py HostedParityTests.test_only_mains_runs_save.
         "parity-hosted.yml run",
@@ -118,10 +115,11 @@ class CacheSaveTests(unittest.TestCase):
         nightly = yaml.safe_load((WORKFLOWS / "nightly-build.yml").read_text())["jobs"]["build"]
         self.assertIs(nightly["with"]["trusted"], False)
 
-    def test_the_launcher_builds_the_runs_own_commit_or_mains(self):
-        decide = yaml.safe_load((WORKFLOWS / "launcher.yml").read_text())["jobs"]["decide"]
-        own = "${{ (github.event_name == 'push' || steps.mode.outputs.dry_run == 'true') && github.sha || '' }}"
-        self.assertEqual(step(decide, "decide")["env"]["HEAD_SHA"], own)
+    def test_the_launcher_diagnostic_checks_out_only_its_own_commit(self):
+        job = yaml.safe_load((WORKFLOWS / "launcher.yml").read_text())["jobs"]["launcher-check"]
+        self.assertTrue(any(action(s) == "actions/checkout" for s in job["steps"]))
+        self.assertFalse(other_code(job))
+
 
 class PackBenchCacheTests(unittest.TestCase):
     """A dispatch from main may compare with any base, a pull request's head too; only a run whose base is main's own
