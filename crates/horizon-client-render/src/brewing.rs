@@ -10,17 +10,17 @@ use crate::{
 use horizon_core::identifier::parse_or_keep;
 use horizon_world::loot::PackOverlay;
 use serde_json::Value;
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 pub use horizon_client_core::potions::{
-    BASE_POTION_COLOR, Category, EFFECTS, EffectDef, POTIONS, PotionDef, all_effects,
-    description_id, effect, is_mod_effect, mod_effects, namespaced, potion, potion_color,
-    register_mod_effects, set_pack_colors,
+    BASE_POTION_COLOR, Category, EFFECTS, EffectDef, EffectModifierDef, ModEffectModifier,
+    ModEffectRegistration, POTIONS, PotionDef, all_effects, description_id, effect, is_mod_effect,
+    mod_effect_modifiers, mod_effects, namespaced, potion, potion_color, register_mod_effects,
+    register_mod_effects_full, register_mod_effects_owned, set_pack_colors,
 };
-/// `MobEffectUtil.formatDuration` at 20 TPS.
-pub fn format_duration(ticks: i32) -> String {
-    format_tick_duration(ticks, 20.0)
-}
 /// `StringUtil.formatTickDuration`: mm:ss, or hh:mm:ss from an hour up, every
 /// field two digits.
 pub fn format_tick_duration(ticks: i32, tick_rate: f32) -> String {
@@ -85,7 +85,9 @@ pub fn contents_effects(stack: &ItemStack) -> Vec<(&'static str, i32, i32)> {
         )
         .collect()
 }
-/// `PotionContents.getAllEffects`, retaining each custom instance's flags.
+/// `PotionContents.getAllEffects`, retaining each custom instance's flags as
+/// `MobEffectInstance.Details.MAP_CODEC` reads them: `ambient` false,
+/// `show_particles` true and `show_icon` following `show_particles` when absent.
 pub fn contents_instances(stack: &ItemStack) -> Vec<crate::effects::EffectInstance> {
     use horizon_client_core::nbt_value::{number, text};
     use horizon_core::nbt::Tag;
@@ -104,13 +106,14 @@ pub fn contents_instances(stack: &ItemStack) -> Vec<crate::effects::EffectInstan
             let Some(def) = text(e.get("id")).and_then(|id| effect(&id)) else {
                 continue;
             };
-            let mut instance = crate::effects::EffectInstance::new(
-                def.id,
+            let mut instance = crate::effects::EffectInstance::from_def(
+                def,
                 number(e.get("duration")).unwrap_or(0) as i32,
                 number(e.get("amplifier")).unwrap_or(0).clamp(0, 255) as i32,
             );
             instance.ambient = number(e.get("ambient")).unwrap_or(0) != 0;
             instance.visible = number(e.get("show_particles")) != Some(0);
+            instance.show_icon = number(e.get("show_icon")).map_or(instance.visible, |v| v != 0);
             effects.push(instance);
         }
     }
@@ -151,10 +154,13 @@ pub fn contents_empty(stack: &ItemStack) -> bool {
         })
 }
 /// Roman amplifier suffix (`potion.potency.N`) and duration lines of a potion's
-/// effects and the stack's custom ones (`PotionContents.getAllEffects`).
+/// effects and the stack's custom ones (`PotionContents.getAllEffects`), the
+/// durations counted at `tick_rate` (`TooltipContext.tickRate`: the level's
+/// `/tick rate`, 20 with no level).
 pub fn tooltip(
     stack: &ItemStack,
     scale: f32,
+    tick_rate: f32,
     translate: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<(String, Category)> {
     let effects = contents_effects(stack);
@@ -167,13 +173,17 @@ pub fn tooltip(
             Category::Neutral,
         )];
     }
-    effect_lines(effects, scale, translate)
+    effect_lines(effects, scale, tick_rate, translate)
 }
 /// `PotionContents.addPotionTooltip`'s line per effect: its name, potency and
-/// scaled duration, for (effect id, duration, amplifier) entries.
+/// scaled duration, for (effect id, duration, amplifier) entries. The duration
+/// shows unless the unscaled one ends within 20 ticks
+/// (`MobEffectInstance.endsWithin(20)`), instant effects included, and reads
+/// as `MobEffectUtil.formatDuration`: `floor(duration * scale)` at `tick_rate`.
 pub fn effect_lines<'a>(
     effects: impl IntoIterator<Item = (&'a str, i32, i32)>,
     scale: f32,
+    tick_rate: f32,
     translate: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<(String, Category)> {
     effects
@@ -188,21 +198,17 @@ pub fn effect_lines<'a>(
                         .unwrap_or_else(|| crate::enchant::level_name(amp as u32 + 1)),
                 );
             }
-            let instant = effect(e).is_some_and(|d| d.instant);
-            if !instant {
-                if duration == -1 {
-                    // MobEffectInstance.isInfiniteDuration: formatDuration says
-                    // the infinite sign, not a time.
-                    line = format!(
-                        "{line} ({})",
-                        translate("effect.duration.infinite").unwrap_or_else(|| "∞".to_owned())
-                    );
+            // MobEffectInstance.isInfiniteDuration: -1.
+            let infinite = duration == -1;
+            if infinite || duration > 20 {
+                let time = if infinite {
+                    // MobEffectUtil.formatDuration says the infinite sign, not a time.
+                    translate("effect.duration.infinite").unwrap_or_else(|| "∞".to_owned())
                 } else {
-                    let scaled = (duration as f32 * scale) as i32;
-                    if scaled > 20 {
-                        line = format!("{line} ({})", format_duration(scaled));
-                    }
-                }
+                    format_tick_duration((duration as f32 * scale).floor() as i32, tick_rate)
+                };
+                let pattern = translate("potion.withDuration").unwrap_or_else(|| "%s (%s)".into());
+                line = horizon_protocol::text::format_java(&pattern, &[line, time]);
             }
             (line, effect(e).map_or(Category::Neutral, |d| d.category))
         })
@@ -214,40 +220,237 @@ pub fn effect_lines<'a>(
 pub struct PotionIngredient {
     pub items: HashSet<String>,
     pub potions: Option<HashSet<String>>,
+    /// The walked tree the stand tests concrete stacks against, as the typed
+    /// snapshot's `Ingredient` does: shape children combine per shape, a
+    /// components rule must match the stack, and a mod kind matches by the
+    /// item list the load resolved for it. `None` only for hand-built
+    /// ingredients, which test by `items` alone.
+    ingredient: Option<BrewIngredient>,
+}
+/// The stand's matcher over one walked ingredient, mirroring the snapshot
+/// `Ingredient`'s `test` without its match-time custom hook (the stand tick
+/// holds no loop context to call it with): a custom leaf therefore matches
+/// by its resolved item list, as the load answered it.
+#[derive(Clone, Debug)]
+struct BrewIngredient {
+    items: HashSet<String>,
+    custom: bool,
+    children: Option<(mod_api::item::crafting::Shape, Vec<Self>)>,
+    rule: Option<BrewRule>,
+}
+impl BrewIngredient {
+    fn compile(walked: &mod_api::__private::WalkedIngredient, items: &Items) -> Option<Self> {
+        let children = match &walked.children {
+            Some((shape, kids)) => Some((
+                shape.clone(),
+                kids.iter()
+                    .map(|kid| Self::compile(kid, items))
+                    .collect::<Option<_>>()?,
+            )),
+            None => None,
+        };
+        let rule = walked
+            .rule
+            .as_ref()
+            .and_then(|rule| BrewRule::compile(rule, &walked.set, items));
+        Some(Self {
+            items: walked.set.clone(),
+            custom: walked.custom.is_some(),
+            children,
+            rule,
+        })
+    }
+    fn test(&self, stack: &ItemStack) -> bool {
+        use mod_api::item::crafting::Shape;
+        match &self.children {
+            Some((Shape::CustomDisplay, kids)) => kids.first().is_some_and(|base| base.test(stack)),
+            Some((Shape::Compound, kids)) => kids.iter().any(|kid| kid.test(stack)),
+            Some((Shape::Intersection, kids)) => kids.iter().all(|kid| kid.test(stack)),
+            Some((Shape::Difference, kids)) => kids.first().is_some_and(|first| {
+                first.test(stack)
+                    && match kids.get(1) {
+                        Some(second) => !second.test(stack),
+                        None => true,
+                    }
+            }),
+            None => {
+                if (!self.custom || !self.items.is_empty())
+                    && !self.items.contains(stack.item.as_ref())
+                {
+                    return false;
+                }
+                self.rule.as_ref().is_none_or(|rule| rule.matches(stack))
+            }
+        }
+    }
+}
+/// A decoded `neoforge:components` rule: the snapshot predicate
+/// (`ComponentPredicate`) recompiled against this load's items.
+#[derive(Clone, Debug)]
+struct BrewRule {
+    expected: ItemStack,
+    patched: HashSet<String>,
+    removed: Vec<String>,
+    strict: bool,
+    defaults: HashMap<String, (ItemStack, Vec<String>)>,
+}
+fn brew_component_id(id: &str) -> Option<String> {
+    horizon_core::identifier::Identifier::parse(id)
+        .ok()
+        .map(|id| id.to_string())
+}
+fn brew_decode(patch: horizon_core::nbt::Compound) -> ItemStack {
+    use horizon_core::nbt::Tag;
+    let (damage, extra) = crate::item_data::decode_components(Some(&Tag::Compound(patch)));
+    let mut stack = ItemStack::new("minecraft:air", 1);
+    stack.damage = damage;
+    stack.extra = extra;
+    stack
+}
+impl BrewRule {
+    fn compile(
+        rule: &mod_api::item::crafting::IngredientRule,
+        candidates: &HashSet<String>,
+        items: &Items,
+    ) -> Option<Self> {
+        let mod_api::item::crafting::IngredientRule::Components {
+            patch,
+            removed,
+            strict,
+        } = rule;
+        let mut decoded = horizon_core::nbt::Compound::default();
+        for (id, value) in patch.iter() {
+            let name = brew_component_id(&id.to_string_lossy())?;
+            let value = if name.starts_with("minecraft:") {
+                horizon_command::item::decoded_component_value(
+                    &name,
+                    value,
+                    &items.component_registry,
+                )
+                .ok()?
+            } else {
+                value.clone()
+            };
+            decoded.insert(name.as_str().into(), value);
+        }
+        let defaults = candidates
+            .iter()
+            .map(|id| {
+                let values = items
+                    .component_defaults
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default();
+                let names = values.keys().map(|key| key.to_string_lossy()).collect();
+                (id.clone(), (brew_decode(values), names))
+            })
+            .collect();
+        Some(Self {
+            expected: brew_decode(decoded),
+            patched: patch
+                .keys()
+                .map(|key| brew_component_id(&key.to_string_lossy()))
+                .collect::<Option<_>>()?,
+            removed: removed
+                .iter()
+                .map(|id| brew_component_id(id))
+                .collect::<Option<_>>()?,
+            strict: *strict,
+            defaults,
+        })
+    }
+    fn matches(&self, stack: &ItemStack) -> bool {
+        use horizon_items::item_data::ingredient_components;
+        if stack.count == 0 || stack.item.as_ref() == "minecraft:air" {
+            return false;
+        }
+        let default = self.defaults.get(stack.item.as_ref());
+        let effective = |id: &str| {
+            if stack.carries_component(None, id) {
+                Some(stack)
+            } else if ingredient_components::removed(stack, id) {
+                None
+            } else {
+                default
+                    .filter(|(_, names)| names.iter().any(|name| name == id))
+                    .map(|(stack, _)| stack)
+            }
+        };
+        if !self.patched.iter().all(|id| {
+            effective(id).is_some_and(|actual| {
+                ingredient_components::component_equal(id, &self.expected, actual)
+            })
+        }) || self.removed.iter().any(|id| effective(id).is_some())
+        {
+            return false;
+        }
+        if self.strict {
+            let mut valid = true;
+            ingredient_components::visit_components(stack, |id| {
+                valid &= self.patched.contains(id);
+            });
+            if !valid
+                || default.is_some_and(|(_, names)| {
+                    names
+                        .iter()
+                        .any(|id| effective(id).is_some() && !self.patched.contains(id))
+                })
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 impl PotionIngredient {
     fn parse(v: &Value, items: &Items) -> Self {
-        let mut set = HashSet::new();
-        // `Ingredient.CODEC` reads each id through `HolderSetCodec` (`TagKey.hashedCodec`
-        // for tags, `Item.CODEC` for items): a bare id or `#tag` names `minecraft`'s.
-        let add = |s: &str, set: &mut HashSet<String>| match s.strip_prefix('#') {
-            Some(tag) => {
-                set.extend(
-                    items
-                        .item_tags
-                        .get(&parse_or_keep(tag))
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
-                );
-            }
-            None => {
-                set.insert(parse_or_keep(s));
-            }
+        // The same walk the typed snapshot uses (`Ingredient::parse` over
+        // `WalkedIngredient`): strings, lists, tags and the NeoForge shapes,
+        // so a snapshot's nonempty ingredient is one the stand can match.
+        // The full walked tree is kept and compiled, so component rules and
+        // shape children test the concrete stack as the snapshot does, and a
+        // mod kind takes the load's resolved answer (`resolved_items`, the
+        // snapshot hook) instead of failing the walk. A walk or compile that
+        // fails (an unresolved tag or a malformed component patch) leaves an
+        // empty set, matching the snapshot parse failing the file.
+        let walked = mod_api::__private::WalkedIngredient::walk_resolved(
+            &v["item"],
+            &items.item_tag_order,
+            &|tag| {
+                items.block_tag_order.get(tag).map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter_map(|block| {
+                            let item = items
+                                .block_items
+                                .get(block)
+                                .map(String::as_str)
+                                .unwrap_or(block);
+                            (item != "minecraft:air" && items.get(item).is_some())
+                                .then(|| item.to_owned())
+                        })
+                        .collect()
+                })
+            },
+            &mod_api::__private::resolved_items,
+            &|data| horizon_core::json_nbt::json_to_compound(data).ok(),
+            &|id| Some(parse_or_keep(id)),
+        );
+        let (set, ingredient) = match walked {
+            Some(walked) => match BrewIngredient::compile(&walked, items) {
+                Some(ingredient) => (walked.set, Some(ingredient)),
+                None => (HashSet::new(), None),
+            },
+            None => (HashSet::new(), None),
         };
-        match &v["item"] {
-            Value::String(s) => add(s, &mut set),
-            Value::Array(a) => a
-                .iter()
-                .filter_map(Value::as_str)
-                .for_each(|s| add(s, &mut set)),
-            _ => {}
-        }
+        // A bare potion id names `minecraft`'s (`Item.CODEC`'s reader, as the
+        // typed parser qualifies it), so it compares with the stack's
+        // qualified potion id.
         let potions = match &v["potion_contents"]["potions"] {
-            Value::String(s) => Some([s.clone()].into_iter().collect()),
+            Value::String(s) => Some([parse_or_keep(s)].into_iter().collect()),
             Value::Array(a) => Some(
                 a.iter()
-                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .filter_map(|x| x.as_str().map(parse_or_keep))
                     .collect(),
             ),
             _ => None,
@@ -255,14 +458,23 @@ impl PotionIngredient {
         Self {
             items: set,
             potions,
+            ingredient,
         }
     }
     pub fn test(&self, stack: &ItemStack) -> bool {
-        self.items.contains(&*stack.item)
-            && self
-                .potions
-                .as_ref()
-                .is_none_or(|p| stack.potion().is_some_and(|x| p.contains(x)))
+        let potion_ok = self
+            .potions
+            .as_ref()
+            .is_none_or(|p| stack.potion().is_some_and(|x| p.contains(x)));
+        if !potion_ok {
+            return false;
+        }
+        match &self.ingredient {
+            // A parsed ingredient tests its concrete stack against the
+            // walked tree (component rules included), as the snapshot does.
+            Some(ingredient) => ingredient.test(stack),
+            None => self.items.contains(&*stack.item),
+        }
     }
 }
 #[derive(Clone, Debug)]
@@ -272,6 +484,7 @@ pub struct BrewingRecipe {
     pub reagent: PotionIngredient,
     pub output: ItemStack,
 }
+#[derive(Clone)]
 pub struct Brewing {
     pub recipes: Vec<BrewingRecipe>,
     /// `RecipePropertySet.BREWING_REAGENTS`.
@@ -281,16 +494,19 @@ pub struct Brewing {
 }
 impl Brewing {
     pub fn load(root: &Path, items: &Items, overlay: &PackOverlay) -> Self {
-        let mut sources =
-            horizon_items::recipe_sources::sources(root, overlay).unwrap_or_else(|e| {
-                log::warn!("Horizon: brewing recipes not loaded: {e}");
-                Vec::new()
-            });
-        sources.retain(|(id, _)| {
-            let path = id.split_once(':').map_or(id.as_str(), |(_, path)| path);
-            path.strip_prefix("brewing/")
-                .is_some_and(|name| !name.contains('/'))
+        let sources = horizon_items::recipe_sources::sources(root, overlay).unwrap_or_else(|e| {
+            log::warn!("Horizon: brewing recipes not loaded: {e}");
+            Vec::new()
         });
+        Self::from_sources(sources, items)
+    }
+    /// The brewing table of `sources`, one load's recipe files (already
+    /// through the ingredient pass when the caller has one).
+    pub fn from_sources(mut sources: Vec<(String, Value)>, items: &Items) -> Self {
+        // Vanilla loads every file under `recipe/**` and the `type` field
+        // decides the recipe class (`BrewingRecipe`'s codec), so a brewing
+        // recipe outside `recipe/brewing/` brews too; the type check below
+        // keeps only `minecraft:brewing` files.
         for (id, _) in &mut sources {
             *id = horizon_items::recipe_sources::qualified(id);
         }
@@ -300,17 +516,12 @@ impl Brewing {
             if v["type"] != "minecraft:brewing" {
                 continue;
             }
-            // `ItemStackTemplate.CODEC` reads the output id via `Item.CODEC`,
-            // which reads via `Identifier.parse`: a bare id names `minecraft`'s.
-            let mut output = ItemStack::new(
-                &parse_or_keep(v["output"]["id"].as_str().unwrap_or("minecraft:potion")),
-                v["output"]["count"].as_u64().unwrap_or(1) as u32,
-            );
-            if let Some(potion) =
-                v["output"]["components"]["minecraft:potion_contents"]["potion"].as_str()
-            {
-                output = output.with_potion(potion);
-            }
+            // BrewingRecipe.output is an ItemStackTemplate: decode the whole
+            // stack, not just its potion id, so custom_name, custom_effects
+            // and component removals from a data pack survive the brew.
+            let tag = horizon_client_core::scoreboard::json_to_tag(&v["output"]);
+            let output = crate::item_data::template_from(&tag)
+                .unwrap_or_else(|| ItemStack::new("minecraft:potion", 1));
             recipes.push(BrewingRecipe {
                 id,
                 input: PotionIngredient::parse(&v["input"], items),
@@ -360,10 +571,10 @@ pub struct BrewTick {
     pub drops: Vec<ItemStack>,
 }
 impl BrewingStand {
+    /// `BrewingStandBlockEntity.<init>`: `totalBrewTime` and `totalFuel` start
+    /// at 0 (`loadAdditional` applies the 400 / 20 defaults when reading NBT).
     pub fn new() -> Self {
         Self {
-            total_brew_time: 400,
-            total_fuel: 20,
             speed: 1.0,
             ..Default::default()
         }
@@ -630,6 +841,121 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Vanilla loads every `recipe/**` file and the `type` field decides:
+    /// a brewing recipe outside `recipe/brewing/` brews, and its reagent is
+    /// accepted in the stand's slot.
+    #[test]
+    fn brewing_type_outside_the_brewing_directory_loads() {
+        let root = content_brewing_root("flat", "");
+        std::fs::write(
+            root.join("data/example/recipe/flat.json"),
+            br#"{"type":"minecraft:brewing","input":{"item":"minecraft:glass_bottle"},"reagent":{"item":"minecraft:sugar"},"output":{"id":"minecraft:emerald"}}"#,
+        )
+        .unwrap();
+        let items = Items::for_tests(Default::default());
+        let recipes = Brewing::load(&root, &items, &PackOverlay::NONE);
+        let flat = recipes
+            .recipes
+            .iter()
+            .find(|r| r.id == "example:flat")
+            .expect("brewing-typed file outside brewing/ is loaded");
+        assert_eq!(&*flat.output.item, "minecraft:emerald");
+        let found = recipes
+            .find(
+                &ItemStack::new("minecraft:glass_bottle", 1),
+                &ItemStack::new("minecraft:sugar", 1),
+            )
+            .expect("the flat recipe brews");
+        assert_eq!(found.id, "example:flat");
+        assert!(recipes.is_reagent(&ItemStack::new("minecraft:sugar", 1)));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The live matcher walks the same ingredient shapes as the typed
+    /// snapshot (an intersection of two potion items) and qualifies a bare
+    /// potion id, so the recipe the snapshot describes is the one that brews.
+    #[test]
+    fn brewing_bare_potion_and_intersection_ingredient_match() {
+        let root = content_brewing_root("bare", "");
+        std::fs::write(
+            root.join("data/example/recipe/brewing/bare.json"),
+            br#"{"type":"minecraft:brewing","input":{"item":{"type":"neoforge:intersection","children":["minecraft:potion","minecraft:potion"]},"potion_contents":{"potions":"water"}},"reagent":{"item":"minecraft:nether_wart"},"output":{"id":"minecraft:potion","components":{"minecraft:potion_contents":{"potion":"minecraft:awkward"}}}}"#,
+        )
+        .unwrap();
+        let items = Items::for_tests(Default::default());
+        let recipes = Brewing::load(&root, &items, &PackOverlay::NONE);
+        let water = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:water");
+        let wart = ItemStack::new("minecraft:nether_wart", 1);
+        let found = recipes
+            .find(&water, &wart)
+            .expect("the bare-potion intersection recipe brews");
+        assert_eq!(found.id, "example:brewing/bare");
+        assert_eq!(
+            found
+                .input
+                .potions
+                .as_ref()
+                .map(|p| p.contains("minecraft:water")),
+            Some(true)
+        );
+        let poison = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:poison");
+        assert_ne!(
+            recipes.find(&poison, &wart).map(|r| r.id.as_str()),
+            Some("example:brewing/bare")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A `neoforge:components` reagent brews only with a stack carrying the
+    /// named component, as the typed snapshot's ingredient tests it: a plain
+    /// stack of the named item is refused.
+    #[test]
+    fn brewing_components_reagent_needs_the_component() {
+        let root = content_brewing_root("components-reagent", "");
+        std::fs::write(
+            root.join("data/example/recipe/brewing/damaged.json"),
+            br#"{"type":"minecraft:brewing","input":{"item":"minecraft:potion"},"reagent":{"item":{"type":"neoforge:components","items":["minecraft:diamond_sword"],"components":{"minecraft:damage":5}}},"output":{"id":"minecraft:emerald"}}"#,
+        )
+        .unwrap();
+        let items = Items::for_tests(Default::default());
+        let recipes = Brewing::load(&root, &items, &PackOverlay::NONE);
+        let water = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:water");
+        let plain = ItemStack::new("minecraft:diamond_sword", 1);
+        assert_ne!(
+            recipes.find(&water, &plain).map(|r| r.id.as_str()),
+            Some("example:brewing/damaged")
+        );
+        let mut damaged = plain.clone();
+        damaged.damage = 5;
+        let found = recipes
+            .find(&water, &damaged)
+            .expect("the damaged sword brews");
+        assert_eq!(found.id, "example:brewing/damaged");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A mod kind brews by the answer the load resolved for it, the same
+    /// list the typed snapshot carries, instead of failing to an empty set.
+    #[test]
+    fn brewing_custom_kind_uses_the_resolved_answer() {
+        let items = Items::for_tests(Default::default());
+        let sources = vec![(
+            "example:brewing/custom".to_owned(),
+            serde_json::json!({"type":"minecraft:brewing","input":{"item":"minecraft:glass_bottle"},"reagent":{"item":{"type":"fixture:thing","horizon:resolved_items":["minecraft:sugar"]}},"output":{"id":"minecraft:emerald"}}),
+        )];
+        let recipes = Brewing::from_sources(sources, &items);
+        let found = recipes
+            .find(
+                &ItemStack::new("minecraft:glass_bottle", 1),
+                &ItemStack::new("minecraft:sugar", 1),
+            )
+            .expect("the resolved custom kind brews");
+        assert_eq!(found.id, "example:brewing/custom");
+        let bottle = ItemStack::new("minecraft:glass_bottle", 1);
+        let stone = ItemStack::new("minecraft:stone", 1);
+        assert!(recipes.find(&bottle, &stone).is_none());
+    }
+
     #[test]
     fn content_brewing_recipe_condition_is_applied() {
         let root = content_brewing_root(
@@ -695,6 +1021,40 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// `BrewingRecipe.output` is a whole `ItemStackTemplate`: a pack's
+    /// custom name and potion contents beyond the potion id reach the brew.
+    #[test]
+    fn output_keeps_its_components() {
+        let root = content_brewing_root("components", "");
+        std::fs::write(
+            root.join("data/example/recipe/brewing/named.json"),
+            br#"{"type":"minecraft:brewing","input":{"item":"minecraft:potion"},"reagent":{"item":"minecraft:sugar"},"output":{"id":"minecraft:splash_potion","count":2,"components":{"minecraft:custom_name":"Zoom","minecraft:potion_contents":{"potion":"minecraft:swiftness","custom_color":16711680,"custom_effects":[{"id":"minecraft:speed","duration":600,"amplifier":2}]}}}}"#,
+        )
+        .unwrap();
+        let items = Items::for_tests(Default::default());
+        let recipes = Brewing::load(&root, &items, &PackOverlay::NONE);
+        let out = &recipes
+            .recipes
+            .iter()
+            .find(|r| r.id == "example:brewing/named")
+            .unwrap()
+            .output;
+        assert_eq!(&*out.item, "minecraft:splash_potion");
+        assert_eq!(out.count, 2);
+        assert_eq!(out.custom_name().as_deref(), Some("Zoom"));
+        assert_eq!(out.potion(), Some("minecraft:swiftness"));
+        assert_eq!(
+            out.custom_potion_effects(),
+            vec![("minecraft:speed".to_owned(), 600, 2)]
+        );
+        let color = out
+            .data()
+            .and_then(|d| d.potion_extra.iter().find(|(k, _)| k == "custom_color"))
+            .and_then(|(_, t)| horizon_client_core::nbt_value::number(Some(t)));
+        assert_eq!(color, Some(16711680));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn stack_fuel_controls_brew_duration_and_consumption() {
         let items = Items::for_tests(Default::default());
@@ -706,10 +1066,12 @@ mod tests {
                 input: PotionIngredient {
                     items: ["minecraft:potion".to_owned()].into_iter().collect(),
                     potions: Some(["minecraft:water".to_owned()].into_iter().collect()),
+                    ingredient: None,
                 },
                 reagent: PotionIngredient {
                     items: ["minecraft:nether_wart".to_owned()].into_iter().collect(),
                     potions: None,
+                    ingredient: None,
                 },
                 output: ItemStack::new("minecraft:potion", 1).with_potion("minecraft:awkward"),
             }],
@@ -804,14 +1166,14 @@ mod tests {
             contents_name_key(&ItemStack::new("minecraft:stone", 1)),
             None
         );
-        assert_eq!(format_duration(9600), "08:00");
-        assert_eq!(format_duration(450), "00:22");
-        assert_eq!(format_duration(140), "00:07");
-        assert_eq!(format_duration(1800), "01:30");
-        assert_eq!(format_duration(72000), "01:00:00");
+        assert_eq!(format_tick_duration(9600, 20.0), "08:00");
+        assert_eq!(format_tick_duration(450, 20.0), "00:22");
+        assert_eq!(format_tick_duration(140, 20.0), "00:07");
+        assert_eq!(format_tick_duration(1800, 20.0), "01:30");
+        assert_eq!(format_tick_duration(72000, 20.0), "01:00:00");
         assert_eq!(format_tick_duration(9600, 40.0), "04:00");
         let poison = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:strong_poison");
-        let t = tooltip(&poison, 1.0, &|_| None);
+        let t = tooltip(&poison, 1.0, 20.0, &|_| None);
         assert_eq!(t[0].0, "poison II (00:21)");
         assert_eq!(POTIONS.len(), 46);
     }
@@ -826,10 +1188,12 @@ mod tests {
             input: PotionIngredient {
                 items: ["minecraft:potion".to_owned()].into_iter().collect(),
                 potions: Some(["minecraft:water".to_owned()].into_iter().collect()),
+                ingredient: None,
             },
             reagent: PotionIngredient {
                 items: ["minecraft:nether_wart".to_owned()].into_iter().collect(),
                 potions: None,
+                ingredient: None,
             },
             output: ItemStack::new("minecraft:potion", 1).with_potion("minecraft:awkward"),
         };
@@ -907,10 +1271,12 @@ mod tests {
                 input: PotionIngredient {
                     items: ["minecraft:potion".to_owned()].into_iter().collect(),
                     potions: Some(["minecraft:water".to_owned()].into_iter().collect()),
+                    ingredient: None,
                 },
                 reagent: PotionIngredient {
                     items: ["minecraft:nether_wart".to_owned()].into_iter().collect(),
                     potions: None,
+                    ingredient: None,
                 },
                 output: ItemStack::new("minecraft:potion", 1).with_potion("minecraft:awkward"),
             }],
@@ -966,7 +1332,7 @@ mod tests {
         let translate = |key: &str| ru.get(key).map(str::to_owned);
         let master =
             ItemStack::new("minecraft:tipped_arrow", 1).with_potion("minecraft:turtle_master");
-        let lines = tooltip(&master, 0.125, &translate);
+        let lines = tooltip(&master, 0.125, 20.0, &translate);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].0.starts_with("Замедление IV ("), "{lines:?}");
         assert!(lines[1].0.starts_with("Сопротивление III ("), "{lines:?}");
@@ -985,10 +1351,12 @@ mod tests {
                 input: PotionIngredient {
                     items: set(&["minecraft:potion"]),
                     potions: Some(set(&["minecraft:water"])),
+                    ingredient: None,
                 },
                 reagent: PotionIngredient {
                     items: set(&["minecraft:nether_wart"]),
                     potions: None,
+                    ingredient: None,
                 },
                 output: ItemStack::new("minecraft:potion", 1).with_potion("minecraft:awkward"),
             }],
@@ -1035,10 +1403,35 @@ mod tests {
         // MobEffectInstance.isInfiniteDuration: a -1 duration says the
         // infinite sign, not a time; a short one still says nothing.
         let translate = |key: &str| (key == "effect.duration.infinite").then(|| "∞".to_owned());
-        let lines = effect_lines([("minecraft:resistance", -1, 0)], 1.0, &translate);
+        let lines = effect_lines([("minecraft:resistance", -1, 0)], 1.0, 20.0, &translate);
         assert_eq!(lines[0].0, "resistance (∞)");
-        let lines = effect_lines([("minecraft:resistance", 15, 0)], 1.0, &translate);
+        let lines = effect_lines([("minecraft:resistance", 15, 0)], 1.0, 20.0, &translate);
         assert_eq!(lines[0].0, "resistance");
+    }
+    /// `PotionContents.addPotionTooltip`: the duration counts at the level's
+    /// tick rate, shows unless the *unscaled* duration ends within 20 ticks
+    /// (instant effects too), and is `floor(duration * scale)`.
+    #[test]
+    fn durations_count_at_the_tick_rate_and_test_the_unscaled_duration() {
+        let translate = |_: &str| None;
+        let line = |e: &str, duration: i32, scale: f32, rate: f32| {
+            effect_lines([(e, duration, 0)], scale, rate, &translate)
+                .remove(0)
+                .0
+        };
+        // Swiftness, 3600 ticks: 01:30 at 40 TPS, 03:00 at 20.
+        assert_eq!(line("minecraft:speed", 3600, 1.0, 40.0), "speed (01:30)");
+        assert_eq!(line("minecraft:speed", 3600, 1.0, 20.0), "speed (03:00)");
+        // An instant effect with a duration shows it.
+        assert_eq!(
+            line("minecraft:instant_health", 200, 1.0, 20.0),
+            "instant_health (00:10)"
+        );
+        // A tipped arrow's 100-tick effect: 12 ticks once scaled, still shown.
+        assert_eq!(line("minecraft:speed", 100, 0.125, 20.0), "speed (00:00)");
+        // 21 ticks shows, 20 doesn't (`endsWithin` is `duration <= 20`).
+        assert_eq!(line("minecraft:speed", 21, 1.0, 20.0), "speed (00:01)");
+        assert_eq!(line("minecraft:speed", 20, 1.0, 20.0), "speed");
     }
     /// `PotionContents.addPotionTooltip` lists `getAllEffects`: the potion's
     /// effects, then the custom ones, and a potion with only custom effects
@@ -1054,12 +1447,12 @@ mod tests {
             ])
         };
         let mut stack = ItemStack::new("minecraft:potion", 1);
-        assert!(tooltip(&stack, 1.0, &|_| None).is_empty());
+        assert!(tooltip(&stack, 1.0, 20.0, &|_| None).is_empty());
         stack.data_mut().potion_extra = vec![(
             "custom_effects".into(),
             Tag::List(vec![custom("minecraft:speed", 600, 1)]),
         )];
-        let lines: Vec<_> = tooltip(&stack, 1.0, &|_| None)
+        let lines: Vec<_> = tooltip(&stack, 1.0, 20.0, &|_| None)
             .into_iter()
             .map(|l| l.0)
             .collect();
@@ -1070,7 +1463,7 @@ mod tests {
             "custom_effects".into(),
             Tag::List(vec![custom("minecraft:glowing", 200, 0)]),
         )];
-        let lines: Vec<_> = tooltip(&mixed, 1.0, &|_| None)
+        let lines: Vec<_> = tooltip(&mixed, 1.0, 20.0, &|_| None)
             .into_iter()
             .map(|l| l.0)
             .collect();
@@ -1110,5 +1503,15 @@ mod tests {
         stack.data_mut().potion_extra = vec![("custom_name".into(), Tag::String("test".into()))];
         assert!(!contents_empty(&stack));
         assert_eq!(contents_color(&stack), 0xFF38_5DC6);
+    }
+
+    #[test]
+    fn fresh_brewing_stand_starts_with_zero_totals() {
+        let stand = BrewingStand::new();
+        assert_eq!(stand.brew_time, 0);
+        assert_eq!(stand.total_brew_time, 0);
+        assert_eq!(stand.fuel, 0);
+        assert_eq!(stand.total_fuel, 0);
+        assert_eq!(stand.speed, 1.0);
     }
 }

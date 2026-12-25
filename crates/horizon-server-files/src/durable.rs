@@ -4,7 +4,8 @@
 //! A file's contents are made durable by writing a temporary sibling,
 //! `sync_all`ing it, and moving it over the destination with
 //! `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` on
-//! Windows — which returns only once the rename metadata is flushed — or
+//! Windows — which returns only once the rename metadata is flushed, and is
+//! made again while another handle holds the file for a moment — or
 //! `rename` plus an `fsync` of the directory on Unix. Every API failure is
 //! an error; nothing silently falls back to a weaker write.
 //!
@@ -30,7 +31,8 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 }
 
 /// Moves `from` onto `to` durably. Both must live in the same directory;
-/// `to` may not exist yet.
+/// `to` may not exist yet. On Windows, a move refused while another handle
+/// holds either file for a moment is made again ([`retry_busy`]).
 pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -45,25 +47,58 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
         // behavior when calling Win32 directly, including a destination
         // that does not exist yet.
         let from = fs::canonicalize(from)?;
-        let to = fs::canonicalize(parent_dir(to))?.join(to.file_name().unwrap());
+        let file_name = to.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("destination path has no file name: {}", to.display()),
+            )
+        })?;
+        let to = fs::canonicalize(parent_dir(to))?.join(file_name);
         let from: Vec<_> = from.as_os_str().encode_wide().chain(Some(0)).collect();
         let to: Vec<_> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-        // Both paths are owned, nul-terminated buffers valid for this
-        // synchronous call.
-        if unsafe {
-            MoveFileExW(
-                from.as_ptr(),
-                to.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        retry_busy(&BUSY_WAITS_MS, || {
+            // Both paths are owned, nul-terminated buffers valid for this
+            // synchronous call.
+            if unsafe {
+                MoveFileExW(
+                    from.as_ptr(),
+                    to.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })?;
     }
     #[cfg(not(windows))]
     fs::rename(from, to)?;
     sync_dir(parent_dir(to))
+}
+
+/// How long [`retry_busy`] waits before each new try, in milliseconds: about 2 s in all.
+#[cfg(windows)]
+const BUSY_WAITS_MS: [u64; 11] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
+
+/// `attempt`, made again after each of `waits_ms` while Windows refuses it because another handle
+/// holds one of the files: access denied (OS error 5) while the file being replaced is open, a
+/// sharing violation (OS error 32) while the one being moved is open without sharing its deletion.
+/// Another save of the same file, or a scanner or indexer reading one just written, lets go within
+/// moments. Once the waits are spent, the refusal is the error, so a file that stays refused (a
+/// read-only one, also access denied) still fails; any other error is returned at once.
+#[cfg(windows)]
+fn retry_busy(waits_ms: &[u64], mut attempt: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let mut waits = waits_ms.iter();
+    loop {
+        match attempt() {
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => match waits.next() {
+                Some(&ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                None => return Err(error),
+            },
+            done => return done,
+        }
+    }
 }
 
 /// The directory `path` is in: `.` for a bare file name, whose `parent` is empty (and an empty path
@@ -300,10 +335,35 @@ fn stage_copy(path: &Path, bytes: &[u8], older: Vec<PathBuf>) -> io::Result<Opti
     }
 }
 
+/// A failure a test gives the next [`rewrite`] on its thread (`REWRITE_FAULT`).
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum RewriteFault {
+    /// The file is emptied and half the bytes written, then the write fails.
+    Partial,
+    /// Every byte is written, then the final sync fails.
+    Sync,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REWRITE_FAULT: std::cell::Cell<Option<RewriteFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// `file` emptied and given `bytes`, synced.
 fn rewrite(mut file: fs::File, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     file.set_len(0)?;
+    #[cfg(test)]
+    if let Some(fault) = REWRITE_FAULT.take() {
+        let (written, what) = match fault {
+            RewriteFault::Partial => (&bytes[..bytes.len() / 2], "write"),
+            RewriteFault::Sync => (bytes, "sync"),
+        };
+        file.write_all(written)?;
+        return Err(io::Error::other(format!("a test's {what} failure")));
+    }
     file.write_all(bytes)?;
     file.sync_all()
 }
@@ -571,6 +631,40 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A move Windows refuses while another handle holds the file is made again until it goes
+    /// through; one still refused once the waits are spent fails with the refusal, and any other
+    /// error at once.
+    #[cfg(windows)]
+    #[test]
+    fn a_busy_move_is_made_again_and_gives_up_after_its_waits() {
+        let refused = |code: i32| -> io::Result<()> { Err(io::Error::from_raw_os_error(code)) };
+        let mut tries = 0;
+        let moved = retry_busy(&[0, 0, 0], || {
+            tries += 1;
+            match tries {
+                1 => refused(5),
+                2 => refused(32),
+                _ => Ok(()),
+            }
+        });
+        assert!(moved.is_ok(), "{moved:?}");
+        assert_eq!(tries, 3);
+        tries = 0;
+        let error = retry_busy(&[0, 0], || {
+            tries += 1;
+            refused(5)
+        })
+        .unwrap_err();
+        assert_eq!((error.raw_os_error(), tries), (Some(5), 3));
+        tries = 0;
+        let error = retry_busy(&[0, 0], || {
+            tries += 1;
+            refused(2)
+        })
+        .unwrap_err();
+        assert_eq!((error.raw_os_error(), tries), (Some(2), 1));
+    }
+
     /// A bare file name (the lists' defaults, in the working directory) has an empty parent.
     #[test]
     fn a_bare_file_name_is_written_and_replaced_in_the_working_directory() {
@@ -588,5 +682,30 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "two");
         remove(path).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn replace_rejects_destination_without_file_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-durable-no-filename-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("source.tmp");
+        std::fs::write(&src, b"keep").unwrap();
+        for bad in [Path::new(""), Path::new(".")] {
+            let err = replace(&src, bad).expect_err("destination without file name should fail");
+            #[cfg(windows)]
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            #[cfg(not(windows))]
+            let _ = err;
+            assert_eq!(
+                std::fs::read(&src).unwrap(),
+                b"keep",
+                "source should remain intact after {bad:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -21,7 +21,6 @@ launcher/lang/ru.json
 launcher/src/account.rs
 launcher/src/account/tests.rs
 launcher/src/backend.rs
-launcher/src/backend/release_loading_tests.rs
 launcher/src/browser/tests.rs
 launcher/src/blocks_settings.rs
 launcher/src/cli.rs
@@ -45,7 +44,6 @@ launcher/src/partner.rs
 launcher/src/servers.rs
 launcher/src/servers/tests.rs
 launcher/src/servers_page.rs
-launcher/src/signed.rs
 launcher/src/sources.rs
 launcher/src/switch_page.rs
 launcher/src/update_handoff.rs

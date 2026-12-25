@@ -1,5 +1,12 @@
+import contextlib
 import datetime as dt
+import os
+import shlex
+import shutil
+import subprocess
+import sys
 import textwrap
+import time
 import tomllib
 from pathlib import Path
 import tempfile
@@ -7,6 +14,36 @@ import unittest
 from unittest import mock
 
 from tools import release_train as train
+
+sys.path.insert(0, str(train.ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
+import yaml  # noqa: E402
+
+# The bash on PATH, as tests/test_pr_ready.py resolves it (#5383, #16860): a bare "bash" on Windows can be
+# WSL's stub (System32 or a WindowsApps alias), which cannot run the workflow's shell at all.
+BASH = shutil.which("bash")
+POSIX_BASH = BASH is not None and not (
+    os.name == "nt" and os.path.basename(os.path.dirname(os.path.normcase(BASH))) in ("system32", "windowsapps"))
+# The decide step reads a successful decision back with jq (only past python3 exiting 0).
+JQ_IN_BASH = POSIX_BASH and subprocess.run(
+    [BASH, "-c", "command -v jq"], capture_output=True).returncode == 0
+
+
+@contextlib.contextmanager
+def scratch_dir():
+    """A temp folder removed on exit, retrying while a just-exited shell child still holds it (Windows)."""
+    folder = tempfile.mkdtemp()
+    try:
+        yield Path(folder)
+    finally:
+        for attempt in range(50):
+            try:
+                shutil.rmtree(folder)
+                break
+            except PermissionError:
+                if attempt == 49:
+                    raise
+                time.sleep(0.1)
+
 
 def owning_workspace(folder):
     """The manifest of the workspace a package belongs to: the nearest Cargo.toml at or above it with [workspace]."""
@@ -236,6 +273,9 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertTrue(train.player_facing("crates/horizon-prepare/src/lib.rs", "launcher"))
         self.assertFalse(train.player_facing("launcher/links.json", "launcher"))
         self.assertFalse(train.player_facing("crates/horizon-client/src/game.rs", "launcher"))
+        self.assertFalse(train.player_facing("crates/horizon-mod-api-gen/dispatch-tests/src/fixtures/api/DragonPhase.rs", "launcher"))
+        self.assertFalse(train.player_facing("crates/horizon-mod-api-gen/dispatch-tests/src/fixtures/api/DragonPhase.rs", "game"))
+        self.assertTrue(train.player_facing("crates/horizon-mod-api-gen/src/build.rs", "launcher"))
 
     def test_the_exporters_are_those_horizon_prepare_names(self):
         found = train.exporters()

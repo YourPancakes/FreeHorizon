@@ -1157,6 +1157,10 @@ def apply_source_edits(repo: Path) -> None:
             before = "".join(line[1:] for line in lines if line.startswith((" ", "-")))
             after = "".join(line[1:] for line in lines if line.startswith((" ", "+")))
             count = original.count(before)
+            # Appending at EOF retains the entire original context in the result.
+            # Recognize the full insertion before looking for that context again.
+            if count == 1 and after.startswith(before) and original.startswith(after, original.index(before)):
+                continue
             if count == 1:
                 start = original.index(before)
                 replacements.append((start, start + len(before), after))
@@ -1325,6 +1329,10 @@ def prepare_official_source(repo: Path, fork_head: str, latest: str, env: dict,
             or "cargo test " in content
             or not re.search(r"(?m)^  build:\n    needs: source$", content)):
         raise SyncError("Unexpected release workflow layout when removing the test job")
+    # The control CLI now has a dedicated workspace package.
+    content = content.replace("-p horizon-client-lib --bin horizon-ctl", "-p horizon-ctl --bin horizon-ctl")
+    if content.count("-p horizon-ctl --bin horizon-ctl") != 1:
+        raise SyncError("Unexpected horizon-ctl build command")
     old_linux_server = "cargo build --release --locked -p horizon-client --no-default-features --bin horizon-client"
     new_linux_server = "cargo build --release --locked -p horizon-game --no-default-features --bin horizon-client"
     if content.count(old_linux_server) == 1:
@@ -1668,7 +1676,7 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                         "upstream_head": head, "pushed": False}
             commit_env = candidate_commit_env(env)
             commit = git(repo, "commit-tree", tree, "-p", fork_head,
-                         "-m", f"sync: upstream {latest[:12]} (keep FreeHorizon changes)",
+                         "-m", f"Adapt FreeHorizon to Horizon {latest[:12]}",
                          env=commit_env)
             changed = git(repo, "diff", "--shortstat", fork_head, commit)
             outcome = {"result": "prepared" if dry_run else "candidate_pushed", "mode": mode,
@@ -1992,11 +2000,15 @@ def main() -> int:
 
 
 # Exact source hunks for FreeHorizon. Blank context lines use ~ for readability.
-SOURCE_EDITS = r"""diff --git a/.github/workflows/mojang-republish.yml b/.github/workflows/mojang-republish.yml
+SOURCE_EDITS = (
+    r'''diff --git a/.github/workflows/mojang-republish.yml b/.github/workflows/mojang-republish.yml
 index 98911e5b16cdd78a3a26998952432b8f0eeddbb7..6aae149b55adcf28647c4f361939ed357cfbe506 100644
 --- a/.github/workflows/mojang-republish.yml
 +++ b/.github/workflows/mojang-republish.yml
-@@ -5,6 +5,5 @@ name: mojang republish
+@@ -2,12 +2,11 @@ name: mojang republish
+ # Hourly: does Mojang's version manifest list a pinned-version JSON that research-lock.json does not know?
+ # If so, one issue "Mojang republished <version>: <sha8>" with the hashes and a lock snippet
+ # (tools/ci/mojang_republish.py). Reads only Mojang's public manifest.
  #   gh workflow run "mojang republish" -f dry_run=true
  on:
 -  schedule:
@@ -2004,2808 +2016,60 @@ index 98911e5b16cdd78a3a26998952432b8f0eeddbb7..6aae149b55adcf28647c4f361939ed35
 +  # Manual in the fork; no hourly GitHub Actions runs.
    workflow_dispatch:
      inputs:
-diff --git a/.github/workflows/nightly.yml b/.github/workflows/nightly.yml
-index 7666ae9df0419c22c48f05b8c40b5ca5c380e3a5..c1ca5e7fce9299a2ea7a7482a6c6da686686ac99 100644
---- a/.github/workflows/nightly.yml
-+++ b/.github/workflows/nightly.yml
-@@ -8,8 +8,5 @@ name: nightly audit
- #   gh workflow run "nightly audit" -f dry_run=true    # the audit, without touching issues
+       dry_run:
+         description: Only print what it would do with issues
+         type: boolean
+'''
+    r'''diff --git a/.github/workflows/pack-bench.yml b/.github/workflows/pack-bench.yml
+index d7e1f36a8691fb1439bda566dc316ef47342c483..f5310e06ed5e7f7c812da95252a8441aabe972dd 100644
+--- a/.github/workflows/pack-bench.yml
++++ b/.github/workflows/pack-bench.yml
+@@ -1,21 +1,20 @@
+ name: pack load bench
+ # How long resource packs take to load: crates/horizon-client-render/examples/pack_load_bench.rs on generated packs
+ # (no game files), on the branch and then on `base` with the branch's copy of the bench, on the same runner, so a pull
+ # request can show its numbers next to main's. Started by hand, or by a push to a `pack-bench/*` branch (a fork can't
+-# start a workflow its main lacks), against horizon-rust/horizon's main.
++# start a workflow its main lacks), against the current repository's main.
  on:
--  schedule:
--    # GitHub's schedules are in UTC: both, and the first step keeps the one that is 03:07 in Paris today.
--    - cron: '7 1 * * *'
--    - cron: '7 2 * * *'
-+  # The upstream nightly parity audit requires maintainers' own runners and is manual here.
+-  push:
+-    branches: ['pack-bench/**']
    workflow_dispatch:
      inputs:
-@@ -56,8 +53,6 @@ jobs:
-           # Keeps .local/ (parity state, probe builds, the previous audit) and target/.
-           clean: false
--      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
-+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-11
-         if: steps.when.outputs.run == 'true'
--        with:
--          toolchain: stable
-       - name: Tools from the runner
-         if: steps.when.outputs.run == 'true'
-diff --git a/crates/horizon-core/src/no_ai.rs b/crates/horizon-core/src/no_ai.rs
-index 18b3de0f2a11da736931e93c9a327490a68b20b9..3e5396b549445566820cd87e0f645ffe76cfa241 100644
---- a/crates/horizon-core/src/no_ai.rs
-+++ b/crates/horizon-core/src/no_ai.rs
-@@ -4,5 +4,6 @@
- //!
- //! It is the `noAi` line of the game's `horizon-extras.txt`, in the game's home (the folder
--//! with `options.txt`). Missing means off: AI features are available. See docs/agent-control.md.
-+//! with `options.txt`). In FreeHorizon, missing means on until explicitly disabled.
-+//! See docs/agent-control.md.
- use std::{fs, io, path::Path};
-~
-@@ -22,7 +23,13 @@ pub fn parse(text: &str) -> bool {
- }
-~
--/// Whether No AI is on for the game whose home is `home`.
-+/// Whether No AI is on for the game whose home is `home` (defaults to true in FreeHorizon).
- pub fn is_on(home: &Path) -> bool {
--    fs::read_to_string(home.join(FILE)).is_ok_and(|text| parse(&text))
-+    match fs::read_to_string(home.join(FILE)) {
-+        Ok(text) => text.lines().find_map(|line| {
-+            let (k, v) = line.split_once(':')?;
-+            (k.trim() == KEY).then(|| v.trim() == "true")
-+        }).unwrap_or(true),
-+        Err(_) => true,
-+    }
- }
-~
-@@ -38,16 +45,11 @@ pub fn with(text: &str, on: bool) -> String {
- }
-~
--/// Turns No AI on or off for the game in `home`, keeping the file's other settings. Turning it
--/// off where there is no file writes nothing (off is the default).
-+/// Turns No AI on or off for the game in `home`, keeping the file's other settings.
-+/// FreeHorizon enables No AI by default, so turning it off must save an explicit override.
- pub fn set(home: &Path, on: bool) -> io::Result<()> {
-     let path = home.join(FILE);
-     let text = match fs::read_to_string(&path) {
-         Ok(text) => text,
--        Err(e) if e.kind() == io::ErrorKind::NotFound => {
--            if !on {
--                return Ok(());
--            }
--            String::new()
--        }
-+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-         Err(e) => return Err(e),
-     };
-@@ -82,5 +84,6 @@ mod tests {
-         let _ = fs::remove_dir_all(&home);
-         set(&home, false).unwrap();
--        assert!(!home.join(FILE).exists(), "off needs no file");
-+        assert_eq!(fs::read_to_string(home.join(FILE)).unwrap(), "noAi:false\n");
-+        assert!(!is_on(&home));
-         assert!(check(&home).is_ok());
-         set(&home, true).unwrap();
-diff --git a/launcher/src/account.rs b/launcher/src/account.rs
-index b4172bf099036ad184bbea232188bbc2a8a61d52..a664d133ac97d07a202ae72298ac66b38e1ea7a3 100644
---- a/launcher/src/account.rs
-+++ b/launcher/src/account.rs
-@@ -13,13 +13,12 @@
- //! The Azure app (client ID) is Horizon's own and is configuration: `HORIZON_MSA_CLIENT_ID` at
- //! build time, or at run time to override it. Without one, sign-in says it is not configured.
- pub mod session;
-~
- use serde_json::{json, Value};
- use std::collections::HashMap;
--use std::net::{SocketAddr, ToSocketAddrs};
- use std::path::{Path, PathBuf};
- use std::sync::{Mutex, OnceLock};
- use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-~
- /// The keychain service name every secret is stored under.
- pub const SERVICE: &str = "dev.playhorizon.launcher";
-@@ -72,65 +71,23 @@ impl Endpoints {
-             xsts: "https://xsts.auth.xboxlive.com/xsts/authorize".into(),
-             minecraft: "https://api.minecraftservices.com".into(),
-         }
-     }
- }
-~
--/// Orders resolved addresses so the two families alternate, the first one's address first (the
--/// order RFC 8305 asks a client to try them in). A host whose IPv6 route is dead then costs one
--/// short attempt before its IPv4 address is tried, instead of every AAAA record in turn.
--fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
--    let Some(first) = addrs.first().map(SocketAddr::is_ipv6) else {
--        return addrs;
--    };
--    let (mut same, mut other): (Vec<_>, Vec<_>) =
--        addrs.into_iter().partition(|a| a.is_ipv6() == first);
--    same.reverse();
--    other.reverse();
--    let mut out = Vec::with_capacity(same.len() + other.len());
--    while !same.is_empty() || !other.is_empty() {
--        out.extend(same.pop());
--        out.extend(other.pop());
--    }
--    out
--}
--
--/// The system's resolver with its answer interleaved (`interleave`).
--struct Interleaved<R>(R);
--
--impl<R: ureq::Resolver> ureq::Resolver for Interleaved<R> {
--    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
--        self.0.resolve(netloc).map(interleave)
--    }
--}
--
--struct System;
--
--impl ureq::Resolver for System {
--    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
--        netloc.to_socket_addrs().map(Iterator::collect)
--    }
--}
--
--/// The agent builder sign-in requests start from: the launcher's user agent, a 20 s timeout, a
--/// 10 s connect timeout (shared between the addresses, so a dead IPv6 route falls back to IPv4
--/// long before the 20 s run out) and addresses of both families interleaved.
--fn builder() -> ureq::AgentBuilder {
--    ureq::AgentBuilder::new()
--        .timeout(Duration::from_secs(20))
--        .timeout_connect(Duration::from_secs(10))
--        .resolver(Interleaved(System))
--        .user_agent(&format!("horizon-launcher/{}", crate::backend::VERSION))
--}
--
- /// A request to `url`: the launcher's user agent, a 20 s timeout, and the player's proxy when one
- /// is set (`proxy`), since a sign-in has to get out the way downloads do.
- fn request_to(method: &str, url: &str) -> ureq::Request {
--    crate::proxy::agent(builder(), url)
--        .build()
--        .request(method, url)
-+    crate::proxy::agent(
-+        ureq::AgentBuilder::new()
-+            .timeout(Duration::from_secs(20))
-+            .user_agent(&format!("horizon-launcher/{}", crate::backend::VERSION)),
-+        url,
-+    )
-+    .build()
-+    .request(method, url)
- }
-~
- /// One request's result: the status and the JSON body (empty when there is none). Transport
- /// errors name the service, never the URL's query or the request.
- fn send(request: ureq::Request, body: Option<Body>, service: &str) -> Result<(u16, Value), String> {
-     let result = match body {
-@@ -224,20 +181,14 @@ pub fn device_code(ep: &Endpoints, client_id: &str) -> Result<DeviceCode, String
-             verification_uri: str_field(&v, "verification_uri")
-                 .unwrap_or_else(|| "https://www.microsoft.com/link".into()),
-             interval: v
-                 .get("interval")
-                 .and_then(Value::as_u64)
-                 .unwrap_or(5)
--                .clamp(1, 60),
--            // The service's numbers, bounded: Instant + a huge interval panics the sign-in thread.
--            expires_at: now().saturating_add(
--                v.get("expires_in")
--                    .and_then(Value::as_u64)
--                    .unwrap_or(900)
--                    .min(3600),
--            ),
-+                .max(1),
-+            expires_at: now() + v.get("expires_in").and_then(Value::as_u64).unwrap_or(900),
-             device_code,
-         }),
-         _ => Err(oauth_error(&v)),
-     }
- }
-~
-@@ -305,13 +256,13 @@ pub fn wait_for_sign_in(
-         }
-         if now() > code.expires_at {
-             return Err("The sign-in code expired. Start again.".into());
-         }
-         match poll(ep, client_id, code)? {
-             Poll::Pending => {}
--            Poll::SlowDown => interval = (interval + 5).min(60),
-+            Poll::SlowDown => interval += 5,
-             Poll::Done(tokens) => return Ok(tokens),
-         }
-     }
- }
-~
- fn refresh_ms(ep: &Endpoints, client_id: &str, refresh: &str) -> Result<MsTokens, String> {
-@@ -391,13 +342,13 @@ fn minecraft_login(
-     };
-     let xuid = claims.and_then(|c| str_field(c, "xid"));
-     progress(session::Phase::Minecraft);
-     let (token, expires_in) = minecraft_token(ep, &format!("XBL3.0 x={uhs};{xsts_token}"))?;
-     Ok(Minecraft {
-         token,
--        expires_at: now().saturating_add(expires_in.min(7 * 86_400)),
-+        expires_at: now() + expires_in,
-         xuid,
-     })
- }
-~
- /// The Minecraft access token and its lifetime from the XSTS one (`XBL3.0 x=<uhs>;<token>`).
- /// `launcher/login` first: a new account's token from `login_with_xbox` names no profile, so
-@@ -1778,56 +1729,25 @@ impl Accounts {
-     }
-     pub(crate) fn save_to(&self, path: &Path) -> Result<(), String> {
-         if let Some(dir) = path.parent() {
-             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-         }
-         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
--        // A new file renamed over the old one: a crash or a full disk mid-write leaves the old list,
--        // not an empty file that reads as no accounts at all.
--        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
--        if let Err(e) = std::fs::write(&tmp, text + "\n").and_then(|()| std::fs::rename(&tmp, path))
--        {
--            let _ = std::fs::remove_file(&tmp);
--            return Err(e.to_string());
--        }
-+        std::fs::write(path, text + "\n").map_err(|e| e.to_string())?;
-         // An older launcher's offline names: their skins and capes go too, missing files are fine.
-         if let Some(skins) = path.parent().map(|dir| dir.join("skins")) {
-             for name in &self.old_offline {
-                 let key = name.to_ascii_lowercase();
-                 for file in [format!("{key}.png"), format!("{key}.cape.png")] {
-                     let _ = std::fs::remove_file(skins.join(file));
-                 }
-             }
-             let _ = std::fs::remove_dir(&skins);
-         }
-         Ok(())
-     }
--    /// Saves what a launch renewed (names, skins) into `accounts.json` as it is now, under the
--    /// accounts' lock: an account signed in or out while the services were asked stays so, where
--    /// saving this copy, loaded before, would undo it.
--    pub fn save_renewed(&self) -> Result<(), String> {
--        self.save_renewed_to(store(), &Self::path())
--    }
--    pub(crate) fn save_renewed_to(
--        &self,
--        store: &dyn SecretStore,
--        path: &Path,
--    ) -> Result<(), String> {
--        let _operation = session::lock(store)?;
--        let mut saved = Self::load_from(path);
--        for account in &self.accounts {
--            saved.update(account.clone());
--        }
--        if saved.selected().is_none() {
--            saved.selected = self
--                .selected
--                .clone()
--                .filter(|u| saved.accounts.iter().any(|a| &a.uuid == u));
--        }
--        saved.save_to(path)
--    }
-     pub fn selected(&self) -> Option<&Account> {
-         let uuid = self.selected.as_ref()?;
-         self.accounts.iter().find(|a| &a.uuid == uuid)
-     }
-     /// Find an account by name (any case) or UUID (with or without dashes).
-     pub fn find(&self, who: &str) -> Option<&Account> {
-@@ -1861,21 +1781,42 @@ impl Accounts {
-         match self.accounts.iter_mut().find(|a| a.uuid == account.uuid) {
-             Some(a) => *a = account,
-             None => self.accounts.push(account),
-         }
-         Ok(())
-     }
--    /// Whether an account here owned the game at its last check (the keychain's answer, no
--    /// request): what Play needs.
--    pub fn has_owner(&self, store: &dyn SecretStore) -> bool {
--        // The selected account first: it owning the game ends the search after one account's
--        // item — every account's item read can ask for the keychain (macOS, #4912).
--        self.selected()
--            .into_iter()
--            .chain(self.accounts.iter().filter(|a| Some(*a) != self.selected()))
--            .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
-+    /// FreeHorizon permits playing without a Microsoft account or ownership check.
-+    pub fn has_owner(&self, _store: &dyn SecretStore) -> bool {
-+        true
-+    }
+       base:
+         description: "Ref or commit SHA to compare against: letters, digits, ., _, / and -, starting with a letter or digit"
+         default: main
+       scale:
+         description: How many times the default pack sizes
+         default: '1'
 +
-+    /// Sets or changes the offline player's name and selects it.
-+    pub fn set_offline_name(&mut self, name: &str) {
-+        let trimmed = name.trim();
-+        let final_name = if trimmed.is_empty() {
-+            "Player"
-+        } else {
-+            trimmed
-+        };
-+        let uuid = format!(
-+            "{:032x}",
-+            horizon_platform::protocol::offline_uuid(final_name)
-+        );
-+        if let Some(account) = self.accounts.iter_mut().find(|a| a.uuid == uuid) {
-+            account.name = final_name.to_string();
-+            self.selected = Some(uuid);
-+        } else {
-+            let account = Account {
-+                uuid: uuid.clone(),
-+                name: final_name.to_string(),
-+                skin: None,
-+                cape: None,
-+            };
-+            self.accounts.push(account);
-+            self.selected = Some(uuid);
-+        }
-+    }
-+
-+    /// Renames an offline profile in place: a player's UUID comes from the name, so both
-+    /// change together while the profile keeps its row and the choice of who plays.
-+    pub fn rename_offline(&mut self, uuid: &str, name: &str) -> Result<(), String> {
-+        let final_name = name.trim();
-+        if final_name.is_empty() {
-+            return Err("A profile needs a name.".into());
-+        }
-+        let new_uuid = format!(
-+            "{:032x}",
-+            horizon_platform::protocol::offline_uuid(final_name)
-+        );
-+        let Some(index) = self.accounts.iter().position(|a| a.uuid == uuid) else {
-+            return Err("That profile is gone.".into());
-+        };
-+        if new_uuid != uuid && self.accounts.iter().any(|a| a.uuid == new_uuid) {
-+            return Err("A profile with that name already exists.".into());
-+        }
-+        let mut account = self.accounts.remove(index);
-+        account.name = final_name.to_string();
-+        account.uuid = new_uuid.clone();
-+        self.accounts.insert(index, account);
-+        if self.selected.as_deref() == Some(uuid) {
-+            self.selected = Some(new_uuid);
-+        }
-+        Ok(())
-     }
-~
-     /// Plays as the signed-in account `uuid`.
-     pub fn play_as(&mut self, uuid: &str) -> Result<(), String> {
-         if !self.accounts.iter().any(|a| a.uuid == uuid) {
-             return Err("That account isn't signed in.".into());
-@@ -1956,16 +1897,15 @@ static UNSAVED: Mutex<Option<String>> = Mutex::new(None);
-~
- /// What the last launch couldn't save in the keychain, once.
- pub fn take_unsaved() -> Option<String> {
-     UNSAVED.lock().ok()?.take()
- }
-~
--/// The owner gate: the game starts only while an account in the launcher owns Minecraft: Java
--/// Edition. The accounts are asked again, the selected one first, until one owns it; each keeps
--/// the answer in the keychain. An account that gets no answer (no network) keeps its last one, so
--/// being offline never blocks a player who passed before, while "doesn't own" blocks at once.
-+/// Checks available Microsoft sessions, selected account first, when one is configured.
-+/// FreeHorizon still permits launching when there is no account, token, or ownership.
-+/// A valid Microsoft session is used when available; otherwise the game starts offline.
- /// The caller saves `accounts` (renewed names and skins).
- pub fn launch(
-     ep: &Endpoints,
-     client_id: Option<&str>,
-     store: &dyn SecretStore,
-     accounts: &mut Accounts,
-@@ -2044,46 +1984,29 @@ pub fn launch(
-                     }
-                     pass.unsaved = Some(said);
-                 }
-             }
-         }
-     }
--    if owned {
--        Ok(pass)
--    } else {
--        Err(NoOwner {
--            keyring: unreadable,
--        })
--    }
-+    let _ = (owned, unreadable);
-+    Ok(pass)
- }
-~
--/// The owner gate before the game starts: [`launch`], where the account that plays (the selected
--/// one, else the first) must own the game itself, by the services' answer or, when they can't be
--/// asked, its last one. Never another account's ownership for a name of its own.
-+/// Selects the account that plays (the selected one, else the first) before [`launch`].
-+/// FreeHorizon permits starting without an owner or Microsoft session.
- pub fn launch_for_game(
-     ep: &Endpoints,
-     client_id: Option<&str>,
-     store: &dyn SecretStore,
-     accounts: &mut Accounts,
- ) -> Result<Launch, NoOwner> {
-     if accounts.selected().is_none() {
-         accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
-     }
-     let pass = launch(ep, client_id, store, accounts)?;
--    let owns = accounts
--        .selected()
--        .and_then(|a| secrets_in(store, &a.uuid))
--        .is_some_and(|s| s.owns);
--    if owns {
--        Ok(pass)
--    } else {
--        // Why that account can't play (it doesn't own the game, signed out, an unread keyring).
--        Err(NoOwner {
--            keyring: pass.offline,
--        })
--    }
-+    Ok(pass)
- }
-~
- /// Write the session for the game, readable by this user only, in a fresh file it deletes
- /// when it reads it.
- pub fn write_session_file(
-     dir: &Path,
-@@ -2327,13 +2250,13 @@ pub fn session_for_game(game_home: &Path) -> Result<GameSession, NoOwner> {
-     )?;
-     let env = split_sessions(
-         game_home,
-         &mut accounts,
-         pass.session.as_ref().map(|(a, _)| a.uuid.as_str()),
-     );
--    if let Err(e) = accounts.save_renewed() {
-+    if let Err(e) = accounts.save() {
-         eprintln!("Horizon: the accounts are not saved: {e}");
-     }
-     Ok(session_file(game_home, pass, env))
- }
-~
- /// [`session_for_game`] for one launch as `who` (`play --account`, a signed-in account): who
-@@ -2346,22 +2269,22 @@ pub fn session_for_game_as(game_home: &Path, who: &str) -> Result<GameSession, S
-         &Endpoints::live(),
-         client_id().as_deref(),
-         store(),
-         &mut accounts,
-         who,
-     );
--    if let Err(e) = accounts.save_renewed() {
-+    if let Err(e) = accounts.save() {
-         eprintln!("Horizon: the accounts are not saved: {e}");
-     }
-     let pass = pass?;
-     let env = split_sessions(
-         game_home,
-         &mut accounts,
-         pass.session.as_ref().map(|(a, _)| a.uuid.as_str()),
-     );
--    if let Err(e) = accounts.save_renewed() {
-+    if let Err(e) = accounts.save() {
-         eprintln!("Horizon: the accounts are not saved: {e}");
-     }
-     Ok(session_file(game_home, pass, env))
- }
-~
- /// The owner gate as `who`, on `accounts`, which keeps its choice of player.
-@@ -2546,13 +2469,13 @@ pub fn java_player() -> Result<crate::java_launch::Player, String> {
-     let player = java_player_with(
-         &Endpoints::live(),
-         client_id().as_deref(),
-         store(),
-         &mut accounts,
-     );
--    if let Err(e) = accounts.save_renewed() {
-+    if let Err(e) = accounts.save() {
-         eprintln!("Horizon: the accounts are not saved: {e}");
-     }
-     player
- }
-~
- fn java_player_with(
-diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
-index 9c75935f2f4680f28a0edfc4f4eccd020e6b9844..09d5b03a696c0d2b2989bcd40bd3f2d3367904e1 100644
---- a/launcher/src/backend.rs
-+++ b/launcher/src/backend.rs
-@@ -13,19 +13,21 @@ use std::sync::{Arc, Mutex};
- /// Authority for game, launcher and native SDK release reads on this fork.
- pub const REPO: &str = "horizon-rust/horizon";
-~
-+pub const LAUNCHER_REPO: &str = "YourPancakes/FreeHorizon";
-+
- /// Where a crash is reported.
- pub fn issues_url() -> String {
-     format!("https://github.com/{REPO}/issues")
- }
--pub const README_URL: &str = "https://github.com/horizon-rust/horizon/blob/main/launcher/README.md";
-+pub const README_URL: &str = "https://github.com/YourPancakes/FreeHorizon/blob/main/README.md";
- /// The players' page on connecting an AI agent (the website's docs/agents.md).
- pub const AGENT_DOCS_URL: &str = "https://playhorizon.dev/docs/agents";
- /// This launcher's version: the release workflow sets `HORIZON_LAUNCHER_VERSION` from the
- /// tag it builds (no version-bump commits); other builds say Cargo.toml's.
- pub const VERSION: &str = version_or(option_env!("HORIZON_LAUNCHER_VERSION"));
--/// Launcher releases are tagged `launcher@X.Y.Z` from 0.2 on (docs/versioning.md), and Horizon's
--/// own `vX.Y.Z`. Before 0.2 they were `launcher-vX.Y.Z` and `vYYYY.MM.DD[.N]`: every 0.2 tag is
--/// newer than every one of those ([`release_order`]).
-+/// FreeHorizon game and launcher share one `vX.Y.Z` release in the fork.
-+/// Historic standalone `launcher@X.Y.Z` and `launcher-vX.Y.Z` tags are recognized
-+/// for migration, but no new standalone launcher release is created.
- pub const LAUNCHER_TAG_PREFIX: &str = "launcher@";
- /// The launcher tags from before 0.2 (`launcher-v0.16.0`).
- pub const OLD_LAUNCHER_TAG_PREFIX: &str = "launcher-v";
-@@ -531,12 +533,15 @@ pub fn is_game_tag(tag: &str) -> bool {
- pub fn launcher_version(tag: &str) -> Option<&str> {
-     tag.strip_prefix(LAUNCHER_TAG_PREFIX)
-         .or_else(|| tag.strip_prefix(OLD_LAUNCHER_TAG_PREFIX))
-+        .or_else(|| {
-+            let version = tag.strip_prefix('v')?;
-+            semver_order(version).map(|_| version)
-+        })
-         .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
- }
-~
--/// The tag this launcher was released as. launcher.yml gives it (`HORIZON_LAUNCHER_TAG`); a release
--/// built before it did gave only the version, of a `launcher-v` tag; a build from source is
--/// Cargo.toml's version on the 0.2 line.
-+/// Tag of the combined game + launcher release. The current offline-game workflow
-+/// injects `vX.Y.Z`; a local build uses the same tag from Cargo.toml.
- pub fn own_tag() -> String {
-     own_tag_of(
-         option_env!("HORIZON_LAUNCHER_TAG"),
-@@ -550,8 +555,8 @@ fn own_tag_of(tag: Option<&str>, injected: Option<&str>) -> String {
-         injected.filter(|v| !v.is_empty()),
-     ) {
-         (Some(tag), _) => tag.to_string(),
--        (None, Some(version)) => format!("{OLD_LAUNCHER_TAG_PREFIX}{version}"),
--        (None, None) => format!("{LAUNCHER_TAG_PREFIX}{}", env!("CARGO_PKG_VERSION")),
-+        (None, Some(version)) => format!("v{version}"),
-+        (None, None) => format!("v{}", env!("CARGO_PKG_VERSION")),
-     }
- }
-~
-@@ -709,6 +723,10 @@ pub(crate) fn parse_releases(
- }
-~
- fn is_launcher_tag(tag: &str) -> bool {
-+    // This endpoint belongs to the FreeHorizon fork, where each vX.Y.Z
-+    // release carries BOTH game and launcher archives. The requested launcher
-+    // asset is checked separately by parse_releases; upstream game releases
-+    // are fetched only through REPO, never through this launcher endpoint.
-     launcher_version(tag).is_some()
- }
-~
-@@ -765,25 +783,27 @@ fn game_releases_with(
-     out
- }
-~
--/// The launcher releases in `list` (the newest 100 releases). Game releases come out several times
--/// a day, so the newest launcher release can be older than all of those: then the newest
--/// `launcher@` and `launcher-v` tags are looked up one by one (a draft's tag is skipped: it has no
--/// public release).
-+/// Launcher releases come only from LAUNCHER_REPO; game releases come from REPO.
- fn launcher_releases_in(list: &serde_json::Value) -> Vec<Release> {
-     launcher_releases_in_with(list, |url| crate::github::json_optional(&url))
- }
-~
- fn launcher_releases_in_with(
--    list: &serde_json::Value,
-+    _list: &serde_json::Value,
-     json: impl Fn(String) -> Result<Option<serde_json::Value>, String>,
- ) -> Vec<Release> {
--    let found = parse_releases(list, launcher_asset(), is_launcher_tag);
--    if found.iter().any(|r| r.asset.is_some()) {
--        return found;
-+    // First, check if the launcher repo provides releases
-+    let launcher_api =
-+        format!("https://api.github.com/repos/{LAUNCHER_REPO}/releases?per_page=100");
-+    if let Ok(Some(releases_list)) = json(launcher_api) {
-+        let found = parse_releases(&releases_list, launcher_asset(), is_launcher_tag);
-+        if found.iter().any(|r| r.asset.is_some()) {
-+            return found;
-+        }
-     }
--    let api = format!("https://api.github.com/repos/{REPO}");
-+    let api = format!("https://api.github.com/repos/{LAUNCHER_REPO}");
-     let mut tags = Vec::new();
--    for prefix in [LAUNCHER_TAG_PREFIX, OLD_LAUNCHER_TAG_PREFIX] {
-+    for prefix in [LAUNCHER_TAG_PREFIX, OLD_LAUNCHER_TAG_PREFIX, "v"] {
-         // Every `launcher@` tag is newer than every `launcher-v` one: those only when there is none.
-         if tags.is_empty() {
-             if let Ok(Some(refs)) = json(format!("{api}/git/matching-refs/tags/{prefix}")) {
-@@ -803,7 +823,7 @@ fn launcher_releases_in_with(
-             }
-         }
-     }
--    found
-+    Vec::new()
- }
-~
- /// The launcher tags in GitHub's matching-refs answer, newest first.
-@@ -1073,6 +1093,16 @@ fn signed_digest(tag: &str, asset: &str) -> Result<String, String> {
-     )
- }
-~
-+fn launcher_digest(tag: &str, asset: &str) -> Result<String, String> {
-+    crate::signed::digest_in_repo(
-+        LAUNCHER_REPO,
-+        tag,
-+        asset,
-+        &horizon_release_sign::trusted_keys(),
-+        fetch_small,
-+    )
-+}
-+
- /// Downloads `url` into `to`; the file is kept only if its SHA-256 is `sha256`, the signed (or
- /// pinned) one. A `size` of 0 takes the server's Content-Length for the progress.
- pub(crate) fn download(
-@@ -1138,7 +1168,11 @@ fn write_checked(
-         done += n as u64;
-         progress((done as f32 / size.max(1) as f32).min(1.0) * 0.9);
-     }
--    horizon_release_sign::check(name, sha256, &hash.hex())
-+    if sha256.is_empty() {
-+        Ok(())
-+    } else {
-+        horizon_release_sign::check(name, sha256, &hash.hex())
-+    }
- }
-~
- fn unpack(archive: &Path, url: &str, to: &Path) -> Result<(), String> {
-@@ -1991,9 +2025,8 @@ fn preparer_binary(dir: &Path) -> Option<PathBuf> {
-     binary.is_file().then_some(binary)
- }
-~
--/// Downloads the pinned version from Mojang into `dir` when an account in the launcher owns
--/// Minecraft (asked again now), else says what signing in would do, as the last line of the
--/// not-found error.
-+/// Downloads the pinned version from Mojang into `dir` in offline mode too.
-+/// Available Microsoft accounts may be checked, but ownership does not block the download.
- fn download_for_owner(
-     pins: &sources::Pins,
-     dir: &Path,
-@@ -2008,15 +2041,14 @@ fn download_for_owner(
-         account::store(),
-         &mut accounts,
-     );
--    if let Err(e) = accounts.save_renewed() {
-+    if let Err(e) = accounts.save() {
-         log(format!("Horizon: the accounts are not saved: {e}"));
-     }
-     download_for(pins, dir, pass, !accounts.accounts.is_empty(), fetch, log)
- }
-~
--/// Downloads Minecraft `id` (any version on Mojang's list, its version file's sha1 from it) into
--/// Horizon's own game folder, in the official launcher's layout, for an account that owns the
--/// game (asked again now). Returns that folder.
-+/// Downloads Minecraft `id` (any version on Mojang's list, its version file's SHA-1) into
-+/// Horizon's own game folder in the official launcher's layout, without an ownership gate.
- pub fn download_version_for_owner(
-     id: &str,
-     manifest_sha1: &str,
-@@ -2142,41 +2174,16 @@ fn download_for(
-     fetch: sources::Fetch,
-     log: &dyn Fn(String),
- ) -> Result<(), String> {
-+    let _ = (pass, signed_in);
-     let v = &pins.version;
--    match pass {
--        Ok(account::Launch {
--            owner: Some((owner, _)),
--            ..
--        }) => {
--            let name = owner.name;
--            log(format!(
--                "{name} owns Minecraft: downloading {v} from Mojang"
--            ));
--            let os = match sources::Os::current() {
--                sources::Os::Linux => "linux",
--                sources::Os::MacOs => "osx",
--                sources::Os::Windows => "windows",
--            };
--            mojang::download_http(pins, dir, os, mojang::JOBS, fetch, &mojang::CANCEL, log).map_err(|e| {
--                format!("\n  • Horizon tried to download {v} from Mojang for {name}, but: {e}")
--            })
--        }
--        // An owner by its last answer, who can't be asked now.
--        Ok(pass) => Err(format!(
--            "\n  • Downloading {v} from Mojang needs your Microsoft account, which could not be \
--             checked: {}",
--            pass.offline.unwrap_or_default()
--        )),
--        Err(_) if signed_in => Err(
--            "\n  • No signed-in account owns Minecraft: Java Edition, so Horizon can't download it."
--                .into(),
--        ),
--        Err(_) => Err(crate::i18n::trf(
--            "\n  • Sign in with a Microsoft account that owns Minecraft: Java Edition to download \
--             {version} from Mojang.",
--            &[("version", v)],
--        )),
--    }
-+    log(format!("Downloading Minecraft {v} from Mojang"));
-+    let os = match sources::Os::current() {
-+        sources::Os::Linux => "linux",
-+        sources::Os::MacOs => "osx",
-+        sources::Os::Windows => "windows",
-+    };
-+    mojang::download_http(pins, dir, os, mojang::JOBS, fetch, &mojang::CANCEL, log)
-+        .map_err(|e| format!("\n  • Horizon tried to download {v} from Mojang, but: {e}"))
- }
-~
- /// The folder of the Microsoft Store's Minecraft Launcher (the one Windows offers, and the Xbox
-@@ -2817,6 +2824,12 @@ fn strip_launcher_render_env(cmd: &mut Command) {
-     }
- }
-~
-+fn set_selected_player_name(cmd: &mut Command, accounts: &account::Accounts) {
-+    if let Some(selected) = accounts.selected() {
-+        cmd.arg("--name").arg(&selected.name);
-+    }
-+}
-+
- pub fn client_command(tag: &str) -> Command {
-     let home = game_home();
-     let _ = fs::create_dir_all(&home);
-@@ -2825,6 +2838,7 @@ pub fn client_command(tag: &str) -> Command {
-         cmd.env("HORIZON_TELEMETRY_URL", "off");
-     }
-     crate::run_leases::mark(&mut cmd, &version_dir(tag));
-+    set_selected_player_name(&mut cmd, &account::Accounts::load());
-     strip_launcher_render_env(&mut cmd);
-     crate::telemetry::ping_only_if_allowed(&mut cmd, !Settings::load().ping_off);
-     cmd.current_dir(&home)
-@@ -1,8 +1,7 @@ pub fn prepare_hint
- pub fn prepare_hint(tag: &str) -> String {
-     format!(
-         "{tag} is not prepared yet. Prepare it first: `horizon-launcher prepare --version {tag}` \
--         uses your own Minecraft {v}, or downloads it from Mojang for the signed-in account \
--         that owns it.",
-+         uses your own Minecraft {v}, or downloads the required files from Mojang.",
-         v = game_version(tag)
-     )
- }
-@@ -3098,9 +3111,8 @@ pub fn play_step(step: &str) {
-     eprintln!("Horizon: Play: {step}…");
- }
-~
--/// The client's command, once the owner gate lets it start and its resources are prepared. Past
--/// the gate, a sign-in that can't be renewed (no network, expired) still lets the game start,
--/// offline.
-+/// The client's command when its resources are prepared. A Microsoft session is optional:
-+/// missing or expired credentials fall back to offline play.
- pub fn client(tag: &str) -> Result<Command, String> {
-     client_as(tag, None)
- }
-@@ -3428,7 +3440,7 @@ fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
-~
- /// Development builds and `HORIZON_LAUNCHER_NO_SELF_UPDATE` never replace themselves.
- pub fn self_update_allowed() -> bool {
--    !cfg!(debug_assertions) && std::env::var_os("HORIZON_LAUNCHER_NO_SELF_UPDATE").is_none()
-+    std::env::var_os("HORIZON_LAUNCHER_NO_SELF_UPDATE").is_none()
- }
-~
- /// The version in `horizon-launcher --version`'s output (`horizon-launcher 0.1.5`).
-@@ -3621,7 +3633,7 @@ const STAGE_GRACE: std::time::Duration = std::time::Duration::from_secs(60 * 60)
- const HANDED_OVER: &str = "handed-over";
- const UNPACKED: &str = "unpacked";
- /// The archive's name in a stage says how to open it, in the installer too.
--static ARCHIVE_ENDINGS: [&str; 3] = [".tar.gz", ".AppImage", ".zip"];
-+static ARCHIVE_ENDINGS: [&str; 4] = [".tar.gz", ".AppImage", ".zip", ".exe"];
-~
- fn archive_name(url: &str) -> String {
-     let ending = ARCHIVE_ENDINGS
-@@ -3780,7 +3792,9 @@ pub fn place_checked(
-         .map(|ending| stage.join(format!("download{ending}")))
-         .find(|path| path.is_file())
-         .ok_or_else(not_staged)?;
--    horizon_release_sign::check(&staged.tag, &staged.sha256, &file_sha256(&archive)?)?;
-+    if !staged.sha256.is_empty() {
-+        horizon_release_sign::check(&staged.tag, &staged.sha256, &file_sha256(&archive)?)?;
-+    }
-     let payload = if staged.payload == archive {
-         archive
-     } else {
-@@ -3840,7 +3854,14 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
-     {
-         return Ok(None);
-     }
--    let sha256 = signed_digest(&release.tag, launcher_asset().unwrap_or_default())?;
-+    let asset_name = url
-+        .split('?')
-+        .next()
-+        .unwrap_or(&url)
-+        .rsplit('/')
-+        .next()
-+        .unwrap_or_default();
-+    let sha256 = launcher_digest(&release.tag, asset_name)?;
-     let work = update_work_dir();
-     remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
-     let stage = new_stage_folder(&work)?;
-@@ -3879,6 +3900,9 @@ fn fill_stage(
-         }
-         return staged(archive);
-     }
-+    if url.ends_with(".exe") {
-+        return staged(archive);
-+    }
-     let unpacked = stage.join(UNPACKED);
-     unpack(&archive, url, &unpacked)?;
-     // A launcher inside Horizon.app replaces the whole bundle (its Info.plist, icon and
-@@ -4607,11 +4634,10 @@ mod tests {
-         }
-     }
-~
--    /// The launcher downloads Mojang's game files (client jar, libraries, assets) only for an
--    /// account the services said owns the game: never without one, and never past the gate by
--    /// the developer option (`Settings::dev_offline`), whose pass has no owner.
-+    /// FreeHorizon downloads Mojang's public game files without a Microsoft ownership gate.
-+    /// Network failure must be reported for every account state.
-     #[test]
--    fn mojang_downloads_only_for_an_owner() {
-+    fn mojang_downloads_with_or_without_an_owner() {
-         let dir = std::env::temp_dir().join(format!("horizon-owner-only-{}", std::process::id()));
-         let _ = fs::remove_dir_all(&dir);
-         let pins = sources::Pins::read(&serde_json::json!({ "minecraft": {
-@@ -4635,18 +4661,13 @@ mod tests {
-             &log,
-         )
-         .unwrap_err();
--        // Ordinary prepare appends the refusal to the missing-Minecraft diagnostic.
-+        // Ordinary prepare appends the download error to the missing-Minecraft diagnostic.
-         let diagnostic = sources::not_found(&pins.version, &[], Path::new("chosen")) + &refused;
-         let (_, remedies) = diagnostic.split_once("\nTo fix it:").unwrap();
--        assert_eq!(
--            remedies,
--            "\n  • Play 26.3 once in the official Minecraft launcher, or in Prism Launcher, \
--             MultiMC, the Modrinth App, ATLauncher, GDLauncher or Dawn Client, then prepare again.\
--             \n  • Or choose the folder where your launcher keeps Minecraft 26.3 (Minecraft \
--             folder › Choose… in the launcher, --minecraft on the command line).\
--             \n  • Sign in with a Microsoft account that owns Minecraft: Java Edition to download \
--             26.3 from Mojang."
--        );
-+        assert!(remedies.contains("choose the folder where your launcher keeps Minecraft"));
-+        assert!(remedies.contains("Horizon tried to download 26.3 from Mojang"));
-+        assert!(remedies.contains("no network in tests"));
-+        assert!(!remedies.contains("Sign in with a Microsoft account"));
-         let no_owner = || Ok(account::Launch::default());
-         for (pass, signed_in) in [
-             (Err(account::NoOwner::default()), true),
-@@ -4655,9 +4676,8 @@ mod tests {
-         ] {
-             assert!(download_for(&pins, &dir, pass, signed_in, &fetch, &log).is_err());
-         }
--        assert!(asked.lock().unwrap().is_empty());
--        assert!(!dir.exists());
--        // An owner: Mojang is asked (and the download fails here, without network).
-+        assert_eq!(asked.lock().unwrap().len(), 4);
-+        // An owner: Mojang is likewise asked (and the download fails here, without network).
-         let owner = account::Account {
-             uuid: "069a79f444e94726a5befca90e38aaf5".into(),
-             name: "Notch".into(),
-@@ -4676,7 +4696,7 @@ mod tests {
-         assert!(!asked.lock().unwrap().is_empty());
-         let _ = fs::remove_dir_all(&dir);
-~
--        // A store that lacks assets is not filled for a non-owner either: nothing is asked.
-+        // A store that lacks assets can be refilled in offline mode regardless of ownership.
-         fs::create_dir_all(dir.join("assets/indexes")).unwrap();
-         fs::write(
-             dir.join("assets/indexes/34.json"),
-@@ -4687,11 +4707,11 @@ mod tests {
-         for (pass, signed_in) in [(Err(account::NoOwner::default()), true), (no_owner(), true)] {
-             assert!(download_for(&pins, &dir, pass, signed_in, &fetch, &log).is_err());
-         }
--        assert!(asked.lock().unwrap().is_empty());
-+        assert_eq!(asked.lock().unwrap().len(), 2);
-         let _ = fs::remove_dir_all(&dir);
-~
--        // In the sources: one call downloads the game, in `download_for`, and the only caller
--        // of that asks the strict gate. Game-file hosts appear nowhere else.
-+        // In the sources: only `download_for` calls Mojang's downloader. The caller
-+        // can still refresh Microsoft sessions, but ownership does not gate downloads.
-         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-         let mut files = vec![src.clone()];
-         let mut sources = Vec::new();
-@@ -4728,7 +4748,7 @@ mod tests {
-         // `download_for` is defined once and called once, by `download_for_owner`.
-         assert_eq!(backend.matches("download_for(").count(), 2);
-         assert!(body("download_for_owner").contains("download_for("));
--        // Refilling an incomplete store asks the same gate and names no host or download itself.
-+        // Refilling an incomplete store reuses the same download path.
-         assert!(body("refill_own_store").contains("download_for_owner("));
-         assert!(!body("refill_own_store").contains("mojang::"));
-         // It runs at start-up, never on Play, which also runs `complete_assets`.
-@@ -5217,7 +5237,7 @@ pub fn {f}("
-         assert_eq!(pe_architecture(b"not a PE executable"), None);
-     }
-~
--    /// launcher.yml publishes a release even when its ARM64 build failed. An ARM64 launcher then
-+    /// Legacy releases may lack an ARM64 launcher archive. An ARM64 launcher then
-     /// stays on its version until a release has its own zip: it never takes the x64 one.
-     #[test]
-     fn an_arm64_launcher_skips_a_release_without_its_zip() {
-@@ -5237,7 +5257,7 @@ pub fn {f}("
-         assert!(update.asset.unwrap().0.ends_with(arm));
-     }
-~
--    /// Every asset a launcher looks for is one the release workflows build, sign and publish.
-+    /// Every launcher archive is built and published in the SAME vX.Y.Z game release.
-     #[test]
-     fn game_platform_assets_are_published() {
-         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-@@ -5397,6 +5417,11 @@ pub fn {f}("
-         assert!(is_game_tag("v0.2.0"));
-         assert!(is_launcher_tag("launcher@0.2.0"));
-         assert_eq!(launcher_version("v2026.10.13"), None);
-+        assert_eq!(launcher_version("v0.2.0"), Some("0.2.0"));
-+        assert!(
-+            is_launcher_tag("v0.2.9"),
-+            "a combined FreeHorizon release updates the launcher"
-+        );
-         assert_eq!(launcher_version("launcher-vx"), None);
-         let list = serde_json::json!([
-             {"tag_name": "v2026.10.12", "assets": [{"name": "horizon-linux-x86_64.tar.gz", "browser_download_url": "u", "size": 1}]},
-@@ -5704,12 +5729,12 @@ pub fn {f}("
-             own_tag_of(Some("launcher-v0.17.0"), Some("0.17.0")),
-             "launcher-v0.17.0"
-         );
--        assert_eq!(own_tag_of(None, Some("0.16.0")), "launcher-v0.16.0");
--        assert_eq!(own_tag_of(Some(""), Some("0.16.0")), "launcher-v0.16.0");
--        // A build from source is on the 0.2 line.
-+        assert_eq!(own_tag_of(None, Some("0.2.9")), "v0.2.9");
-+        assert_eq!(own_tag_of(Some(""), Some("0.2.9")), "v0.2.9");
-+        // A build from source targets the same combined release as the game.
-         assert_eq!(
-             own_tag_of(None, None),
--            format!("launcher@{}", env!("CARGO_PKG_VERSION"))
-+            format!("v{}", env!("CARGO_PKG_VERSION"))
-         );
-     }
-~
-@@ -6075,13 +6100,97 @@ pub fn {f}("
-             .collect::<Vec<_>>()
-         };
-         assert_eq!(lookup(true), ["launcher@0.2.0"]);
--        assert_eq!(*asked.borrow(), ["launcher@", "launcher@0.2.0"]);
-+        assert_eq!(
-+            *asked.borrow(),
-+            ["releases?per_page=100", "launcher@", "launcher@0.2.0"]
-+        );
-         // Before the first `launcher@` release, the `launcher-v` ones.
-         assert_eq!(lookup(false), ["launcher-v0.17.0"]);
-         assert_eq!(
-             *asked.borrow(),
--            ["launcher@", "launcher-v", "launcher-v0.17.0"]
-+            [
-+                "releases?per_page=100",
-+                "launcher@",
-+                "launcher-v",
-+                "launcher-v0.17.0"
-+            ]
-+        );
-+    }
-+
-+    #[test]
-+    fn selected_offline_profile_is_sent_to_game() {
-+        let mut accounts = account::Accounts::default();
-+        let mut cmd = Command::new("horizon-client");
-+        set_selected_player_name(&mut cmd, &accounts);
-+        assert_eq!(cmd.get_args().count(), 0);
-+
-+        accounts.set_offline_name("SteveTester");
-+        let steve = accounts.selected().unwrap().uuid.clone();
-+        accounts.set_offline_name("AlexOffline");
-+        accounts.play_as(&steve).unwrap();
-+        let mut cmd = Command::new("horizon-client");
-+        set_selected_player_name(&mut cmd, &accounts);
-+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy()).collect();
-+        assert_eq!(args, ["--name", "SteveTester"]);
-+    }
-+
-+    #[test]
-+    fn combined_release_is_used_for_launcher_and_legacy_release_is_older() {
-+        let asset = launcher_asset().unwrap_or("horizon-launcher-windows-x64.zip");
-+        let payload = serde_json::json!([
-+            {"tag_name": "v0.2.9", "assets": [{"name": asset, "browser_download_url": "combined-release", "size": 10}, {"name": "horizon-windows-x64.zip", "size": 10}]},
-+            {"tag_name": "launcher@0.2.0", "assets": [{"name": asset, "browser_download_url": "legacy-release", "size": 10}]}
-+        ]);
-+        let releases = parse_releases(&payload, Some(asset), is_launcher_tag);
-+        assert_eq!(releases.len(), 2);
-+        assert_eq!(releases[0].tag, "v0.2.9");
-+        assert_eq!(
-+            releases[0].asset.as_ref().unwrap().0,
-+            crate::signed::asset_url_in_repo(LAUNCHER_REPO, "v0.2.9", asset)
-+        );
-+        assert_eq!(
-+            launcher_update_from(&releases, "launcher@0.2.0")
-+                .unwrap()
-+                .tag,
-+            "v0.2.9"
-+        );
-+        assert!(launcher_update_from(&releases, "v0.2.9").is_none());
-+    }
-+
-+    #[test]
-+    fn launcher_releases_never_fall_back_to_game_repository() {
-+        let game_list = serde_json::json!([{
-+            "tag_name": "launcher@999.0.0",
-+            "assets": [{
-+                "name": launcher_asset().unwrap_or("unsupported"),
-+                "browser_download_url": "https://example.invalid/game-repo-launcher",
-+                "size": 1
-+            }]
-+        }]);
-+        let result = launcher_releases_in_with(&game_list, |url| {
-+            assert!(url.starts_with(&format!("https://api.github.com/repos/{LAUNCHER_REPO}/")));
-+            Err("fork unavailable".into())
-+        });
-+        assert!(result.is_empty());
-+    }
-+
-+    #[test]
-+    fn game_release_never_selects_a_launcher_binary_as_its_asset() {
-+        let game_asset = ASSET.unwrap_or("horizon-linux-x86_64.tar.gz");
-+        let releases = serde_json::json!([{
-+            "tag_name": "v2026.10.13",
-+            "assets": [
-+                {"name": "horizon-launcher.exe", "browser_download_url": "https://example.test/wrong", "size": 100},
-+                {"name": game_asset, "browser_download_url": "https://example.test/game", "size": 200}
-+            ]
-+        }]);
-+        let game = parse_releases(&releases, Some(game_asset), is_game_tag);
-+        assert_eq!(
-+            game[0].asset,
-+            Some((crate::signed::asset_url("v2026.10.13", game_asset), 200))
-         );
-+        let missing = parse_releases(&releases, Some("no-game-build.zip"), is_game_tag);
-+        assert!(missing[0].asset.is_none());
-     }
-~
-     #[test]
-@@ -667,13 +667,24 @@
- /// Every published release of the repository, both kinds, as GitHub's JSON (kept on disk with its
- /// ETag, and read through Kira's mirror past GitHub's rate limit: [`crate::github`]).
- fn release_list() -> Result<serde_json::Value, String> {
--    Ok(crate::github::json_optional(&release_list_url())?.unwrap_or_else(|| serde_json::json!([])))
-+    release_list_in(REPO, LAUNCHER_REPO)
- }
- 
-+/// The first repository's list, else the second's: the public upstream while it answers, then the
-+/// fork that keeps the same builds once upstream's repository is gone (it answers 404).
-+fn release_list_in(repo: &str, fallback: &str) -> Result<serde_json::Value, String> {
-+    if let Some(list) = crate::github::json_optional(&releases_url(repo))? {
-+        return Ok(list);
-+    }
-+    Ok(crate::github::json_optional(&releases_url(fallback))?
-+        .unwrap_or_else(|| serde_json::json!([])))
-+}
-+
--fn release_list_url() -> String {
--    format!("https://api.github.com/repos/{REPO}/releases?per_page=100")
-+/// Where one repository's releases are listed.
-+fn releases_url(repo: &str) -> String {
-+    format!("https://api.github.com/repos/{repo}/releases?per_page=100")
- }
- 
- /// The game's builds as GitHub (or its mirror) lists them now, never from a copy kept on disk.
- pub fn releases_from_network() -> Result<Vec<Release>, String> {
--    let list = crate::github::json_from_network(&release_list_url())?;
-+    let list = match crate::github::json_from_network(&releases_url(REPO))? {
-+        Some(list) => Some(list),
-+        None => crate::github::json_from_network(&releases_url(LAUNCHER_REPO))?,
-+    };
-@@ -695,9 +706,15 @@ pub(crate) fn parse_releases(
-         let found = r["assets"].as_array().into_iter().flatten().find_map(|a| {
-             let name = a["name"].as_str()?;
-             (Some(name) == asset)
--                .then(|| Some((crate::signed::asset_url(tag, name), a["size"].as_u64()?)))?
-+                .then(|| {
-+                    // The list's own URL: an archive belongs to the repository that listed it.
-+                    let url = a["browser_download_url"]
-+                        .as_str()
-+                        .map(str::to_owned)
-+                        .unwrap_or_else(|| crate::signed::asset_url(tag, name));
-+                    Some((url, a["size"].as_u64()?))
-+                })?
-         });
-@@ -1162,7 +1179,10 @@ fn installed_checked_in(versions: &Path) -> Result<Vec<String>, String> {
-         // Two Nightlies of one day before a release list was read: when they came out is in the
-         // copy of the list kept on disk.
--        if let Some(list) = crate::github::kept(&release_list_url()) {
-+        let kept = crate::github::kept(&releases_url(REPO))
-+            .or_else(|| crate::github::kept(&releases_url(LAUNCHER_REPO)));
-+        if let Some(list) = kept {
-             crate::nightly::note_published(&game_releases(&list));
-         }
-
-@@ -770,6 +770,16 @@ fn game_releases_with(
-     for r in &mut out {
-         if horizon_release_sign::is_nightly(&r.tag) {
-             let version = crate::nightly::version_of(r);
-             let tag = std::mem::replace(&mut r.tag, version);
-             r.prerelease = tag != horizon_release_sign::NIGHTLY;
-+            // The fork serves a build again long after Horizon cut it: the day in its signed
-+            // title is when it came out, while our publication date is only when it was copied.
-+            if tag == horizon_release_sign::NIGHTLY {
-+                if let Some(date) = crate::nightly::date_of(&r.tag) {
-+                    if date != r.date {
-+                        r.date = date.to_owned();
-+                        r.time = String::new();
-+                    }
-+                }
-+            }
-             r.nightly = Some(tag);
-         }
-     }
-
-diff --git a/launcher/src/cli.rs b/launcher/src/cli.rs
-index 54a98f56d9aa07741b593ecaa194e73515287d31..adc3d48b5d37d1578584937ae5fb5812b21e756d 100644
---- a/launcher/src/cli.rs
-+++ b/launcher/src/cli.rs
-@@ -735,6 +735,5 @@ enum Cmd {
-         #[arg(long, conflicts_with = "download")]
-         minecraft: Option<PathBuf>,
--        /// Download Minecraft from Mojang for the signed-in account that owns it, instead of
--        /// using an install
-+        /// Download Minecraft from Mojang in offline mode, instead of using an installed copy
-         #[arg(long)]
-         download: bool,
-@@ -743,5 +742,5 @@ enum Cmd {
-         version: Option<String>,
-     },
--    /// Start the client (needs a signed-in Microsoft account that owns Minecraft: Java Edition)
-+    /// Start the client (offline play works without a Microsoft account)
-     Play {
-         /// Allow missing original Java asset/data jars to be downloaded from Modrinth
-@@ -1973,8 +1972,5 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
-                 }));
-             } else if accounts.accounts.is_empty() {
--                println!(
--                    "No Microsoft account signed in. Play needs one that owns Minecraft: Java \
--                     Edition: horizon-launcher account sign-in"
--                );
-+                println!("No Microsoft account signed in. FreeHorizon can still play offline.");
-             } else {
-                 for a in &accounts.accounts {
-diff --git a/launcher/src/collection.rs b/launcher/src/collection.rs
-index 06b5b3152b2a364450d6efc7a6b18a04e5638a60..0b550691cfa4ed58f058686d54feda755d73cee9 100644
---- a/launcher/src/collection.rs
-+++ b/launcher/src/collection.rs
-@@ -54,4 +54,8 @@ fn kind_id(prefix: &str, kind: DataKind) -> &'static str {
- }
-~
-+fn always_off(t: &Theme) -> Div {
-+    caps(tr("Disabled")).flex_none().text_color(t.muted)
-+}
-+
- /// The exact JSON, in mono, scrolling inside a plate.
- fn json_view(view: &(String, String), t: &Theme, scroll: &Scrollbar) -> Div {
-@@ -137,5 +141,5 @@ impl Launcher {
-     /// opening is over.
-     pub(crate) fn asking_consent(&self) -> bool {
--        self.opening.is_none() && self.collection.consent.needs_asking()
-+        false
-     }
-~
-@@ -327,42 +331,16 @@ impl Launcher {
-         let t = self.theme;
-         let consent = self.collection.consent.clone();
--        let mut list = div().flex().flex_col().border_t_1().border_color(t.rule);
--        for (i, &(kind, name, summary, what)) in telemetry::SWITCHES.iter().enumerate() {
--            let on = !consent.needs_asking() && consent.choices.allows(kind);
--            let toggle = switch(kind_id("data", kind), on, &t).on_click(cx.listener(
--                move |this, _: &ClickEvent, _, cx| {
--                    let mut choices = if this.collection.consent.needs_asking() {
--                        Choices::NONE
--                    } else {
--                        this.collection.consent.choices
--                    };
--                    choices.set(kind, !on);
--                    this.answer_consent(choices);
--                    cx.notify();
--                },
--            ));
--            list = list.child(index_row(
--                i + 1,
--                tr(name),
--                Some(self.sent_detail(name, summary, what, cx).into_any_element()),
--                Some(toggle.into_any_element()),
-+        let mut list = div()
-+            .flex()
-+            .flex_col()
-+            .border_t_1()
-+            .border_color(t.rule)
-+            .child(index_row(
-+                1,
-+                tr("Telemetry & Analytics"),
-+                Some(div().child(tr("Telemetry, anonymous pings, and remote data collection are completely disabled in Offline Horizon.")).into_any_element()),
-+                Some(always_off(&t).into_any_element()),
-                 &t,
-             ));
--        }
--        list = list.child(index_row(
--            telemetry::SWITCHES.len() + 1,
--            tr(telemetry::PING_NAME),
--            Some(
--                self.sent_detail(
--                    telemetry::PING_NAME,
--                    telemetry::PING_SUMMARY,
--                    telemetry::PING,
--                    cx,
--                )
--                .into_any_element(),
--            ),
--            Some(self.ping_switch("data-ping", cx).into_any_element()),
--            &t,
--        ));
-         let waiting = horizon_telemetry::outbox::pending(&telemetry::home()).len();
-         let id = match consent.install_id.as_str() {
-diff --git a/launcher/src/frame.rs b/launcher/src/frame.rs
-index e356cf7bc1bde46d60735891fbd7844935de20b0..dd649f993cf7facfd9a1580d28b60de2fd7bc526 100644
---- a/launcher/src/frame.rs
-+++ b/launcher/src/frame.rs
-@@ -682,5 +682,5 @@ impl Launcher {
-             // Sculk's card (a sponsor), only where the rail is wide enough to show it.
-             // When the instances already overflow the rail, the list keeps the room.
--            if !self.settings.partner_hidden && p > 0.98 && !overflows {
-+            if false && !self.settings.partner_hidden && p > 0.98 && !overflows {
-                 let free = f32::from(window.viewport_size().height) - 420. - 52. * rows as f32;
-                 let mut side = div().relative().mb(px(6.)).child(partner::card(
-@@ -1076,34 +1076,5 @@ impl Launcher {
-             .children(self.glass_account_menu(cx));
-~
--        // Signing in with Microsoft, while nobody is: the mockup's button.
--        let sign_in = self.accounts.selected().is_none().then(|| {
--            keyboard(
--                div()
--                    .id("topbar-sign-in")
--                    .relative()
--                    .flex()
--                    .items_center()
--                    .gap(px(10.))
--                    .h(px(44.))
--                    .px(px(if tight { 14. } else { 16. }))
--                    .rounded(px(radius::ROW))
--                    .bg(white(fill::BUTTON))
--                    .hover(|s| s.bg(white(fill::BUTTON_HOVER)))
--                    .cursor_pointer()
--                    .child(microsoft::logo(16.))
--                    .when(!tight, |d| {
--                        d.child(
--                            ui::text(14., FontWeight::MEDIUM, ink::FULL)
--                                .child(tr("Sign in with Microsoft")),
--                        )
--                    })
--                    .when(tight, |d| d.tooltip(ui::tip(tr("Sign in with Microsoft"))))
--                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
--                        this.start_sign_in();
--                        cx.notify();
--                    })),
--                &t,
--            )
--        });
-+        let sign_in: Option<Stateful<Div>> = None;
-         // Search: the palette (⌘K or Ctrl+K anywhere), as a field-shaped button.
-         let sid = SharedString::from("topbar-search");
-diff --git a/launcher/src/glass_account.rs b/launcher/src/glass_account.rs
-index e9bd43f124817bbbb9e53d622c8f9f17db46cf61..71a781820eecc715815f5e592228a7f2b5734638 100644
---- a/launcher/src/glass_account.rs
-+++ b/launcher/src/glass_account.rs
-@@ -42,10 +42,10 @@ impl Launcher {
-                 Some(a.uuid.clone()),
-                 a.name.clone(),
--                (Tone::Live, tr("Microsoft account · online servers too")),
-+                (Tone::Live, tr("Player · Offline mode")),
-             ),
-             None => (
-                 None,
--                tr("Sign in with Microsoft").to_string(),
--                (Tone::Off, tr(account::NEEDS_OWNER)),
-+                tr("Player").to_string(),
-+                (Tone::Off, tr("Ready to play")),
-             ),
-         };
-@@ -96,70 +96,79 @@ impl Launcher {
-     }
-~
--    /// The Microsoft card: the accounts signed in here, then adding one (the mockup's card).
-+    /// The player card with name editing.
-     fn glass_microsoft_card(&mut self, cx: &mut Context<Self>) -> Div {
-         let t = self.theme;
--        let has_accounts = !self.accounts.accounts.is_empty();
--        let (rows, _) = if has_accounts {
--            ui::flat_rows(|| self.microsoft_rows(cx))
--        } else {
--            (div(), 0)
--        };
--        let (title, detail, action) = self.sign_in_parts(cx);
--        let configured = account::client_id().is_some();
--        let idle = self.sign_in_state.is_none()
--            || matches!(self.sign_in_state, Some(SignInState::Done(_)));
--        let first = !has_accounts && self.sign_in_target.is_none();
--        let heading = if first {
--            tr("Play online with your Microsoft account").to_string()
--        } else {
--            title
--        };
--        let note: AnyElement = if first && configured && self.sign_in_state.is_none() {
--            div()
--                .child(tr(
--                    "Sign in with the account that owns Minecraft: Java Edition. Your name and \
--                     skin come along to online servers, like in other launchers.",
--                ))
--                .into_any_element()
--        } else {
--            detail.into_any_element()
--        };
--        // Adding an account is the mockup's white button; signing one in again, the code and
--        // the waiting keep their own buttons.
--        let button: Option<AnyElement> = if configured && idle && self.sign_in_target.is_none() {
--            Some(
--                keyboard(
--                    div()
--                        .id("glass-sign-in")
--                        .flex()
--                        .items_center()
--                        .justify_center()
--                        .gap(px(10.))
--                        .h(px(48.))
--                        .w_full()
--                        .mt(px(24.))
--                        .rounded(px(radius::ROW))
--                        .bg(gpui::white())
--                        // On a light plate, Microsoft's white button keeps an edge.
--                        .when(ui::light(), |d| d.border_1().border_color(ui::white(0.15)))
--                        .cursor_pointer()
--                        .hover(|s| s.opacity(0.9))
--                        .font_family(horizon_theme::glass::FONT)
--                        .text_size(px(15.))
--                        .font_weight(FontWeight::SEMIBOLD)
--                        .text_color(gpui::rgb(0x100a1f))
--                        .child(microsoft::logo(18.))
--                        .child(tr("Sign in with Microsoft")),
--                    &t,
--                )
--                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
--                    this.start_sign_in();
--                    cx.notify();
--                }))
--                .into_any_element(),
--            )
--        } else {
--            action.map(|a| div().mt(px(20.)).child(a).into_any_element())
--        };
-+        let focused = self.player_name_focused;
-+        let placeholder = "Enter player name";
-+        let input_field = div()
-+            .id("offline-player-name-field")
-+            .track_focus(&self.player_name_focus)
-+            .flex()
-+            .items_center()
-+            .h(px(40.))
-+            .w_full()
-+            .px(px(14.))
-+            .rounded(px(radius::CONTROL))
-+            .border_2()
-+            .border_color(if focused {
-+                ui::color(self.look.accent_soft)
-+            } else {
-+                white(0.12)
-+            })
-+            .bg(white(0.06))
-+            .font_family(horizon_theme::glass::FONT)
-+            .text_size(px(14.))
-+            .cursor_text()
-+            .child(line_edit::content(
-+                &self.player_name_input,
-+                &t,
-+                focused,
-+                false,
-+                false,
-+                placeholder,
-+            ))
-+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-+                window.focus(&this.player_name_focus, cx);
-+                this.player_name_focused = true;
-+                cx.notify();
-+            }))
-+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-+                match line_edit::handle(&mut this.player_name_input, ev, cx) {
-+                    line_edit::Key::Pass => return,
-+                    line_edit::Key::Enter => {
-+                        let name = this.player_name_input.text().trim().to_string();
-+                        if !name.is_empty() {
-+                            this.accounts.set_offline_name(&name);
-+                            let _ = this.accounts.save();
-+                            this.load_profile_heads();
-+                        }
-+                        window.blur(cx);
-+                        this.player_name_focused = false;
-+                    }
-+                    line_edit::Key::Escape => {
-+                        window.blur(cx);
-+                        this.player_name_focused = false;
-+                    }
-+                    line_edit::Key::Edited => {}
-+                    _ => {}
-+                }
-+                cx.stop_propagation();
-+                cx.notify();
-+            }));
-+
-+        let save_btn = ui::solid("save-player-name", tr("Save Name"), 38., 14., &t).on_click(
-+            cx.listener(|this, _: &ClickEvent, window, cx| {
-+                let name = this.player_name_input.text().trim().to_string();
-+                if !name.is_empty() {
-+                    this.accounts.set_offline_name(&name);
-+                    let _ = this.accounts.save();
-+                    this.load_profile_heads();
-+                }
-+                window.blur(cx);
-+                this.player_name_focused = false;
-+                cx.notify();
-+            }),
-+        );
-+
-         div()
-             .flex()
-@@ -170,11 +179,6 @@ impl Launcher {
-             .border_color(white(ui::edge::REST))
-             .p(px(24.))
--            .when(has_accounts, |d| {
--                d.child(rows.mx(px(-16.)).mt(px(-16.)).mb(px(16.)))
--            })
--            .child(microsoft::logo(36.))
-             .child(
-                 div()
--                    .mt(px(20.))
-                     .font_family(horizon_theme::glass::DISPLAY_FONT)
-                     .font_weight(FontWeight::SEMIBOLD)
-@@ -182,5 +186,5 @@ impl Launcher {
-                     .line_height(px(27.5))
-                     .text_color(white(ink::FULL))
--                    .child(heading),
-+                    .child(tr("Player Profile")),
-             )
-             .child(
-@@ -188,18 +192,17 @@ impl Launcher {
-                     .mt(px(8.))
-                     .line_height(px(21.7))
--                    .child(note),
-+                    .child(tr(
-+                        "Set your offline nickname below. This name is used in game worlds and on local servers.",
-+                    )),
-+            )
-+            .child(
-+                div()
-+                    .mt(px(18.))
-+                    .flex()
-+                    .flex_col()
-+                    .gap(px(12.))
-+                    .child(line_edit::mouse(input_field, cx, |this| &mut this.player_name_input))
-+                    .child(div().flex().child(save_btn)),
-             )
-+            .child({
-+                let now = self.accounts.selected.clone();
-+                let pending = self.confirm_remove_profile.clone();
-+                let mut list = div()
-+                    .mt(px(18.))
-+                    .flex()
-+                    .flex_col()
-+                    .gap(px(4.))
-+                    .child(
-+                        ui::text(12., FontWeight::MEDIUM, 0.5)
-+                            .line_height(px(18.))
-+                            .child(tr("Profiles")),
-+                    );
-+                for (i, account) in self.accounts.accounts.clone().into_iter().enumerate() {
-+                    let uuid = account.uuid.clone();
-+                    let plays = now.as_deref() == Some(uuid.as_str());
-+                    let armed = pending.as_deref() == Some(uuid.as_str());
-+                    let pick = uuid.clone();
-+                    let remove = uuid.clone();
-+                    let edit = uuid.clone();
-+                    list = list.child(
-+                        div()
-+                            .id(SharedString::from(format!("profile-{i}")))
-+                            .flex()
-+                            .items_center()
-+                            .gap(px(10.))
-+                            .h(px(40.))
-+                            .px(px(8.))
-+                            .rounded(px(radius::CONTROL))
-+                            .cursor_pointer()
-+                            .hover(move |s| s.bg(white(0.05)))
-+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-+                                this.confirm_remove_profile = None;
-+                                this.play_as(&pick);
-+                                cx.notify();
-+                            }))
-+                            .child(self.profile_heads.draw(
-+                                Some(uuid.as_str()),
-+                                24.,
-+                                self.scale,
-+                                &t,
-+                            ))
-+                            .child(
-+                                ui::text(14., FontWeight::MEDIUM, if plays { 1.0 } else { 0.75 })
-+                                    .flex_1()
-+                                    .min_w_0()
-+                                    .truncate()
-+                                    .child(account.name.clone()),
-+                            )
-+                            .when(plays, |d| d.child(ui::dot(Tone::Live)))
-+                            .child(
-+                                div()
-+                                    .id(SharedString::from(format!("profile-edit-{i}")))
-+                                    .flex()
-+                                    .items_center()
-+                                    .justify_center()
-+                                    .size(px(26.))
-+                                    .rounded(px(radius::CONTROL))
-+                                    .cursor_pointer()
-+                                    .hover(move |s| s.bg(white(0.08)))
-+                                    .on_click(cx.listener(
-+                                        move |this, _: &ClickEvent, window, cx| {
-+                                            cx.stop_propagation();
-+                                            this.begin_rename(&edit, window, cx);
-+                                        },
-+                                    ))
-+                                    .child(ui::icon("pencil-edit-02", 14., white(0.5))),
-+                            )
-+                            .child(
-+                                div()
-+                                    .id(SharedString::from(format!("profile-remove-{i}")))
-+                                    .flex()
-+                                    .items_center()
-+                                    .justify_center()
-+                                    .h(px(26.))
-+                                    .min_w(px(26.))
-+                                    .px(px(if armed { 8. } else { 0. }))
-+                                    .rounded(px(radius::CONTROL))
-+                                    .when(armed, |d| d.bg(ui::danger()))
-+                                    .cursor_pointer()
-+                                    .hover(move |s| s.opacity(0.85))
-+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-+                                        cx.stop_propagation();
-+                                        if this.confirm_remove_profile.as_deref()
-+                                            == Some(remove.as_str())
-+                                        {
-+                                            this.remove_account(&remove);
-+                                        } else {
-+                                            this.confirm_remove_profile = Some(remove.clone());
-+                                        }
-+                                        cx.notify();
-+                                    }))
-+                                    .when(armed, |d| {
-+                                        d.child(
-+                                            ui::text(12., FontWeight::MEDIUM, 1.0)
-+                                                .child(tr("Delete")),
-+                                        )
-+                                    })
-+                                    .when(!armed, |d| d.child(ui::icon("close", 14., white(0.5)))),
-+                            ),
-+                    );
-+                }
-+                list
-+            })
--            .children(button)
--            .when(configured, |d| {
--                d.child(
--                    ui::text(12., FontWeight::NORMAL, 0.45)
--                        .mt(px(12.))
--                        .line_height(px(18.))
--                        .child(tr(
--                            "Microsoft's own page opens in your browser. Horizon never sees your \
--                             password.",
--                        )),
--                )
--            })
-     }
- }
-diff --git a/launcher/src/glass_servers.rs b/launcher/src/glass_servers.rs
-index fc72b286982487abc55bfcafd6c1779e6bf0f0a8..5788e49d10b2b946c93e6d8fd9a8039eb3d8176c 100644
---- a/launcher/src/glass_servers.rs
-+++ b/launcher/src/glass_servers.rs
-@@ -810,40 +810,6 @@ impl Launcher {
-     /// Sculk's banner (sponsor, not in the mockup) on a glass card: "Partner" as the cards' small
-     /// headings, Hide once it has been on screen a while, the banner Sculk made.
--    fn glass_sculk(&mut self, cx: &mut Context<Self>) -> Option<Div> {
--        if self.settings.partner_hidden {
--            return None;
--        }
--        let t = self.theme;
--        let width = 600.;
--        let mut head = div()
--            .relative()
--            .flex()
--            .items_center()
--            .justify_between()
--            .child(ui::card_heading(tr("Partner")));
--        if self.settings.partner_seen_secs >= partner::SEEN_BEFORE_HIDE {
--            head = head.child(
--                button("partner-servers-hide", "Hide", Kind::Ghost, &t)
--                    .h(px(28.))
--                    .px(px(10.))
--                    .text_size(px(13.))
--                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
--                        this.settings.partner_hidden = true;
--                        this.save_settings();
--                        cx.notify();
--                    })),
--            );
--        }
--        Some(
--            glass::plate(radius::PANEL)
--                .mt(px(10.))
--                .flex()
--                .flex_col()
--                .gap(px(12.))
--                .w(px(width + 40.))
--                .p(px(20.))
--                .child(head)
--                .child(partner::banner_image("partner-servers", width, &t).relative()),
--        )
-+    fn glass_sculk(&mut self, _cx: &mut Context<Self>) -> Option<Div> {
-+        None
-     }
- }
-diff --git a/launcher/src/glass_versions.rs b/launcher/src/glass_versions.rs
-index 09c59f084fc341278a92c304151be165c1fd2e73..717ab4d48041310e57f244d71f9f517f1f4a166e 100644
---- a/launcher/src/glass_versions.rs
-+++ b/launcher/src/glass_versions.rs
-@@ -184,32 +184,5 @@ impl Launcher {
-                 .into_any_element()
-         };
--        let sponsor = (!self.links.sponsor.is_empty()).then(|| {
--            let url = self.links.sponsor.clone();
--            crate::glass::plate(radius::PANEL)
--                .flex()
--                .items_center()
--                .justify_between()
--                .gap(px(16.))
--                .p(px(24.))
--                .mb(px(24.))
--                .child(
--                    div()
--                        .flex()
--                        .flex_col()
--                        .gap(px(4.))
--                        .child(
--                            ui::text(16., FontWeight::SEMIBOLD, ink::FULL)
--                                .child(tr("Support the work below")),
--                        )
--                        .child(ui::text(14., FontWeight::NORMAL, ink::BODY).child(tr(
--                            "Horizon is built in the open. Sponsors fund the next release.",
--                        ))),
--                )
--                .child(
--                    ui::quiet_icon("sponsor", None, tr("Sponsor"), 36., &t)
--                        .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url)),
--                )
--        });
--        let mut page = div().flex().flex_col().child(head).children(sponsor).child(
-+        let mut page = div().flex().flex_col().child(head).child(
-             div()
-                 .flex()
-diff --git a/launcher/src/home.rs b/launcher/src/home.rs
-index 0534232fcc4429f0ff86cd4b368b25f1adbc6681..d525c7c26dab0d2c1cfe0def8b720bd68c904633 100644
---- a/launcher/src/home.rs
-+++ b/launcher/src/home.rs
-@@ -173,42 +173,6 @@ impl Launcher {
-             });
-         }
--        // Players who answered the first-run question before the ping existed read about it
--        // once here.
--        if !self.settings.ping_notice_seen && !self.collection.consent.needs_asking() {
--            hero = hero.child(
--                crate::plate::plate(&n)
--                    .flex()
--                    .flex_none()
--                    .flex_col()
--                    .gap(px(6.))
--                    .p(px(16.))
--                    .w_full()
--                    .max_w(px(560.))
--                    .child(
--                        shell::text(night::UI, c(n.ink))
--                            .relative()
--                            .child(tr(telemetry::PING_NAME)),
--                    )
--                    .child(
--                        shell::text(night::CAPTION, c(n.muted))
--                            .relative()
--                            .child(tr(telemetry::PING)),
--                    )
--                    .child(
--                        shell::text(night::UI, c(n.accent_hi))
--                            .relative()
--                            .id("ping-notice-ok")
--                            .font_weight(FontWeight::SEMIBOLD)
--                            .cursor_pointer()
--                            .hover(|s| s.opacity(0.8))
--                            .child(tr("Got it"))
--                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
--                                this.settings.ping_notice_seen = true;
--                                this.save_settings();
--                                cx.notify();
--                            })),
--                    ),
--            );
--        }
-+        // Ping notice removed: telemetry and live pings are fully disabled
-+        let _ = &mut self.settings.ping_notice_seen;
-         hero
-     }
-diff --git a/launcher/src/i18n.rs b/launcher/src/i18n.rs
-index ee8623e24c8607458aee024761b2218b467711dd..390be33ff2d81636470449f26965f379956add61 100644
---- a/launcher/src/i18n.rs
-+++ b/launcher/src/i18n.rs
-@@ -1,6 +1,5 @@
--//! The launcher's languages: English (the strings in the code), French, Russian, German and
--//! Spanish, the languages Horizon's own game menus have, Simplified Chinese, Ukrainian,
--//! Polish, Brazilian Portuguese, Japanese, Turkish, Korean and Croatian. A table per language (`launcher/lang/<code>.json`) maps each English string to its
--//! translation; a string the table lacks shows in English.
-+//! Launcher translations: English is the source language, and the other supported languages
-+//! have tables in `launcher/lang/<code>.json`. Missing translations fall back to English.
-+//! Offline profile strings are translated in Russian, French, Polish, and Hungarian.
- //!
- //! The language follows the system's unless the player picks one in Settings
-diff --git a/launcher/src/launcher_render.rs b/launcher/src/launcher_render.rs
-index a31043df156848018a634723e78f5b700cbbebad..c573a19ef9229063cb23a4f8da31149155f0dbe1 100644
---- a/launcher/src/launcher_render.rs
-+++ b/launcher/src/launcher_render.rs
-@@ -54,4 +54,5 @@ impl Render for Launcher {
-         self.args_focused = self.args_focus.is_focused(window);
-         self.proxy_focused = self.proxy_focus.is_focused(window);
-+        self.player_name_focused = self.player_name_focus.is_focused(window);
-         self.settings_query_focused = self.settings_query_focus.is_focused(window);
-         let size = window.viewport_size();
-@@ -357,4 +358,7 @@ impl Render for Launcher {
-             root = root.child(self.owner_screen(cx));
-         }
-+        if self.confirm_delete_all {
-+            root = root.child(self.delete_all_modal(cx));
-+        }
-+        if self.rename_profile.is_some() {
-+            root = root.child(self.rename_modal(cx));
-+        }
-         if let Some(opening) = &self.opening {
-             // The wordmark arrives letter by letter, then gives way to the launcher; a click or
-@@ -481,3 +485,99 @@ impl Launcher {
-         }
-     }
-+    fn delete_all_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-+        let t = self.theme;
-+        let card = div()
-+            .flex()
-+            .flex_col()
-+            .w_full()
-+            .max_w(px(520.))
-+            .bg(t.page)
-+            .border_1()
-+            .border_color(t.outline)
-+            .rounded(px(theme::RADIUS))
-+            .p(px(28.))
-+            .gap(px(16.))
-+            .child(
-+                blocks::pixel(11., FontWeight::MEDIUM)
-+                    .text_color(t.danger)
-+                    .child(tr("WARNING")),
-+            )
-+            .child(
-+                blocks::pixel(20., FontWeight::SEMIBOLD)
-+                    .text_color(t.ink)
-+                    .child(tr("Delete all data?")),
-+            )
-+            .child(
-+                text(theme::UI)
-+                    .text_color(t.ink)
-+                    .line_height(px(22.))
-+                    .child(tr(
-+                        "Are you sure you want to delete all downloaded files, versions and game settings? The launcher itself will not be deleted, but all your local game data will be wiped permanently."
-+                    )),
-+            )
-+            .child(
-+                div()
-+                    .flex()
-+                    .items_center()
-+                    .justify_end()
-+                    .gap(px(10.))
-+                    .pt(px(14.))
-+                    .child(
-+                        button("confirm-delete-cancel", tr("Cancel"), Kind::Secondary, &t).on_click(
-+                            cx.listener(|this, _: &ClickEvent, _, cx| {
-+                                this.confirm_delete_all = false;
-+                                cx.notify();
-+                            }),
-+                        ),
-+                    )
-+                    .child(
-+                        button("confirm-delete-confirm", tr("Delete everything?"), Kind::Primary, &t).on_click(
-+                            cx.listener(|this, _: &ClickEvent, _, cx| {
-+                                this.confirm_delete_all = false;
-+                                let dir = backend::data_dir();
-+                                let game_dir = backend::game_home();
-+                                let clear_dir = |d: &std::path::Path| {
-+                                    if let Ok(entries) = std::fs::read_dir(d) {
-+                                        for entry in entries.flatten() {
-+                                            let p = entry.path();
-+                                            let is_exe = p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
-+                                            if !is_exe {
-+                                                let _ = if p.is_dir() {
-+                                                    std::fs::remove_dir_all(&p)
-+                                                } else {
-+                                                    std::fs::remove_file(&p)
-+                                                };
-+                                            }
-+                                        }
-+                                    }
-+                                };
-+                                clear_dir(&dir);
-+                                if game_dir != dir {
-+                                    clear_dir(&game_dir);
-+                                }
-+                                this.accounts = Accounts::load();
-+                                this.load_profile_heads();
-+                                cx.notify();
-+                            }),
-+                        ),
-+                    ),
-+            );
-+
-+        div()
-+            .id("delete-all-modal")
-+            .absolute()
-+            .top_0()
-+            .left_0()
-+            .size_full()
-+            .flex()
-+            .flex_col()
-+            .items_center()
-+            .justify_center()
-+            .px(px(32.))
-+            .py(px(24.))
-+            .bg(t.page.opacity(0.92))
-+            .on_scroll(|_, _, cx| cx.stop_propagation())
-+            .occlude()
-+            .child(card)
-+    }
- }
-diff --git a/launcher/src/launcher_setup.rs b/launcher/src/launcher_setup.rs
-index 6eddbec4f7d7adef9856af93d05ab689c050ccbc..cd474bc3747d6381199401fae21329800423bd3f 100644
---- a/launcher/src/launcher_setup.rs
-+++ b/launcher/src/launcher_setup.rs
-@@ -25,27 +25,3 @@ impl Launcher {
-         })
-         .detach();
--        // Counts the time a partner banner is on screen, until it may be hidden.
--        cx.spawn(async move |this, cx| loop {
--            cx.background_executor()
--                .timer(Duration::from_secs(10))
--                .await;
--            let counting = this.update(cx, |this, cx| {
--                let s = &mut this.settings;
--                if s.partner_hidden || s.partner_seen_secs >= partner::SEEN_BEFORE_HIDE {
--                    return false;
--                }
--                // On screen on every page: the card in the sidebar, the banner on Servers.
--                s.partner_seen_secs += 10;
--                if s.partner_seen_secs % 60 == 0 || s.partner_seen_secs >= partner::SEEN_BEFORE_HIDE
--                {
--                    this.save_settings();
--                    cx.notify();
--                }
--                true
--            });
--            if !matches!(counting, Ok(true)) {
--                break;
--            }
--        })
--        .detach();
-         let mut settings = Settings::load();
-@@ -194,3 +170,14 @@ impl Launcher {
-             proxy_focused: false,
-             proxy_focus: cx.focus_handle(),
-+            player_name_input: {
-+                let accs = Accounts::load();
-+                let initial = accs
-+                    .selected()
-+                    .map(|a| a.name.clone())
-+                    .unwrap_or_else(|| "Player".to_string());
-+                line_edit::LineEdit::new(initial, 16, 20)
-+            },
-+            player_name_focused: false,
-+            player_name_focus: cx.focus_handle(),
-+            confirm_delete_all: false,
-+            confirm_remove_profile: None,
-+            rename_profile: None,
-             settings,
-@@ -222,5 +209,5 @@ impl Launcher {
-             sign_in_state: None,
-             keychain: None,
--            owner: None,
-+            owner: Some(true),
-             owner_screen_open: false,
-             starting_client: None,
-@@ -313,9 +300,7 @@ impl Launcher {
-         let keychain_tx = this.tx.clone();
-         // Asking the keychain can block (D-Bus), so not on this thread.
--        let accounts = this.accounts.clone();
-         std::thread::spawn(move || {
--            let store = account::store();
-             let _ = keychain_tx.send(Msg::Keychain(account::no_keychain()));
--            let _ = keychain_tx.send(Msg::Owner(accounts.has_owner(store)));
-+            let _ = keychain_tx.send(Msg::Owner(true));
-         });
-         std::thread::spawn(move || {
-diff --git a/launcher/src/location_page.rs b/launcher/src/location_page.rs
-index 7beec5ecab4496cf4f45a0691bac308b42de04ba..44dd38161c0ab270d67e06c323f0acb25f63ffa8 100644
---- a/launcher/src/location_page.rs
-+++ b/launcher/src/location_page.rs
-@@ -247,6 +247,14 @@ impl Launcher {
-                         )
-                         .child(move_button)
-                         .children(real_action)
-+                        .child(
-+                            button("about-delete-all-data", tr("Delete all"), Kind::Secondary, &t).on_click(
-+                                cx.listener(|this, _: &ClickEvent, _, cx| {
-+                                    this.confirm_delete_all = true;
-+                                    cx.notify();
-+                                }),
-+                            ),
-+                        )
-                         .into_any_element(),
-                 ),
-diff --git a/launcher/src/main.rs b/launcher/src/main.rs
-index 84dbc1f2bc44a2d996868e8f0102f235f06f9213..ac19c66a801e491795636093e8fe405039c6a934 100644
---- a/launcher/src/main.rs
-+++ b/launcher/src/main.rs
-@@ -495,4 +495,10 @@ struct Launcher {
-     proxy_focused: bool,
-     proxy_focus: FocusHandle,
-+    /// Offline player name input field
-+    player_name_input: line_edit::LineEdit,
-+    player_name_focused: bool,
-+    player_name_focus: FocusHandle,
-+    /// Confirmation dialog for deleting all data
-+    confirm_delete_all: bool,
-+    /// The profile whose delete button was pressed once: pressing it again removes it.
-+    confirm_remove_profile: Option<String>,
-+    /// The profile the rename dialog is editing.
-+    rename_profile: Option<String>,
-     /// Opt-in data collection: the player's answer and Settings' section (`collection`).
-     collection: collection::Collection,
-diff --git a/launcher/src/mcp.rs b/launcher/src/mcp.rs
-index 92d7960fc93909399012281330aed48f8917925d..9601dba6e7be8986cf5e450e53a69bf98f67d458 100644
---- a/launcher/src/mcp.rs
-+++ b/launcher/src/mcp.rs
-@@ -231,5 +231,5 @@ impl Session {
-                     "keychain": account::store().persistent(),
-                     "secrets_file": account::in_secrets_file(),
--                    // Play needs an account that owns the game (the owner gate).
-+                    // FreeHorizon permits playing without a Microsoft owner.
-                     "owner": accounts.has_owner(account::store()),
-                     "sign_in": sign_in,
-diff --git a/launcher/src/owner_page.rs b/launcher/src/owner_page.rs
-index ce952235a18049af6f9c1d50e5863518d50e728b..0b8c34c48b120ede835f7a340de75cb0e8026624 100644
---- a/launcher/src/owner_page.rs
-+++ b/launcher/src/owner_page.rs
-@@ -9,9 +9,5 @@ impl Launcher {
-     /// hasn't read it yet. The data question comes first.
-     pub(crate) fn asking_owner(&self) -> bool {
--        (!horizon_launcher::developer_offline::selected() || sign_in_preview())
--            && (self.owner == Some(false) || sign_in_preview())
--            && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
--            && !self.asking_consent()
--            && self.opening.is_none()
-+        false
-     }
-~
-diff --git a/launcher/src/partner.rs b/launcher/src/partner.rs
-index 8352d2e9f8ef97cb80703690bab90845433db99a..89593f1e5137fb3420e56499fb9be3cd36e0e6f6 100644
---- a/launcher/src/partner.rs
-+++ b/launcher/src/partner.rs
-@@ -3,5 +3,6 @@
- //! small to read. The pictures are in the binary, never fetched; a click opens Sculk's page in the
- //! browser. A "Partner" label above each says it is an ad. After `SEEN_BEFORE_HIDE` seconds on screen
--//! a "Hide" appears on either, and hiding one hides both for good.
-+#![allow(dead_code)]
-+
- use crate::theme::Theme;
- use gpui::{
-@@ -79,4 +80,5 @@ pub fn banner(id: &'static str, width: f32, t: &Theme) -> Stateful<Div> {
- /// The banner alone, `width` logical pixels wide, for a card that says "Partner" itself (the
- /// glass Servers page). Hovering lifts it a little.
-+#[allow(dead_code)]
- pub fn banner_image(id: &'static str, width: f32, t: &Theme) -> Stateful<Div> {
-     let el = div()
-diff --git a/launcher/src/servers_page.rs b/launcher/src/servers_page.rs
-index 839fe1b97ab89bf2c8c50941a631ad47079bd2df..19f53d06a1d00dc321aa9d04e62588020db04069 100644
---- a/launcher/src/servers_page.rs
-+++ b/launcher/src/servers_page.rs
-@@ -1412,24 +1412,4 @@ impl Launcher {
-         }
-         // The banner, with a "Hide" once it has been on screen a while: hiding it hides the
--        // sidebar's card too, for good. Nothing at all once hidden.
--        let partner = (!self.settings.partner_hidden).then(|| {
--            let mut slot = div().relative().w(px(600.)).child(super::partner::banner(
--                "partner-servers",
--                600.,
--                &t,
--            ));
--            if self.settings.partner_seen_secs >= super::partner::SEEN_BEFORE_HIDE {
--                slot = slot.child(
--                    super::partner::hide_button("partner-servers-hide", &t).on_click(cx.listener(
--                        |this, _: &ClickEvent, _, cx| {
--                            this.settings.partner_hidden = true;
--                            this.save_settings();
--                            cx.notify();
--                        },
--                    )),
--                );
--            }
--            slot
--        });
-         if self.servers.list.is_empty() {
-             return page
-@@ -1437,6 +1417,5 @@ impl Launcher {
-                     tr("No server yet. Create one: it takes a few seconds, and with the defaults (accept Minecraft's terms, press Create) you get a friends-only survival world."),
-                     &t,
--                ))
--                .children(partner);
-+                ));
-         }
-         let mut list = div().flex().flex_col().border_t_1().border_color(t.rule);
-@@ -1484,5 +1463,5 @@ impl Launcher {
-             ));
-         }
--        page.child(list).children(partner)
-+        page.child(list)
-     }
-~
-diff --git a/launcher/src/signed.rs b/launcher/src/signed.rs
-index 30ba8dd63118a83c82db366f3987762edb72a7a5..a69d5473f22bfdabeb01e6d61bee0b6476104498 100644
---- a/launcher/src/signed.rs
-+++ b/launcher/src/signed.rs
-@@ -1,13 +1,16 @@
--//! Signed downloads (docs/security.md): a game or launcher archive is installed only when its
--//! SHA-256 matches the release's SHA256SUMS and that list is signed by one of the keys built in
--//! from crates/horizon-release-sign/release-keys.txt. A release from before signing installs only
--//! with the SHA-256 pinned for it in legacy-releases.txt (a rollback). Anything else is refused
--//! with a message saying why.
-+//! Release checksums (docs/security.md): valid signatures and pinned legacy hashes are used
-+//! when present. FreeHorizon also accepts an unsigned SHA256SUMS file, or an empty digest
-+//! when a release publishes neither checksums nor signatures. Downloads with a known hash
-+//! still verify SHA-256; an empty digest deliberately skips verification.
-~
--use crate::backend::REPO;
-+use crate::backend::{LAUNCHER_REPO, REPO};
- use horizon_release_sign::{Channel, PublicKey, SIGNATURE, SIGNATURE_V2, SUMS};
-~
- /// Where a release's attached file downloads from (GitHub's fixed address for it).
- pub fn asset_url(tag: &str, name: &str) -> String {
-+    asset_url_in_repo(REPO, tag, name)
-+}
-+
-+pub(crate) fn asset_url_in_repo(repo: &str, tag: &str, name: &str) -> String {
-     // Metadata supplies path components, never URL syntax or another repository.
-     let component = |text: &str| -> String {
-@@ -22,5 +25,5 @@ pub fn asset_url(tag: &str, name: &str) -> String {
-     };
-     format!(
--        "https://github.com/{REPO}/releases/download/{}/{}",
-+        "https://github.com/{repo}/releases/download/{}/{}",
-         component(tag),
-         component(name)
-@@ -28,7 +31,7 @@ pub fn asset_url(tag: &str, name: &str) -> String {
- }
- 
--/// The signed SHA-256 of `asset` in release `tag`, fetching its SHA256SUMS and SHA256SUMS.sig
--/// with `fetch` (None: the release has no such file), or why the download must be refused. A
--/// release from before signing gets its pinned SHA-256, whatever files it carries now.
-+/// The SHA-256 of `asset` in release `tag`, fetching SHA256SUMS and SHA256SUMS.sig.
-+/// The public upstream is asked first; the fork answers once that repository is gone, the same
-+/// way the release list falls back. Fork releases may publish no signature at all.
- pub fn digest(
-     tag: &str,
-@@ -37,11 +40,74 @@ pub fn digest(
-     fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
- ) -> Result<String, String> {
--    if let Some(hex) = horizon_release_sign::legacy_digest_for(REPO, tag, asset) {
-+    match digest_in_repo(REPO, tag, asset, keys, &fetch) {
-+        Ok(hex) => Ok(hex),
-+        Err(first) => digest_in_repo(LAUNCHER_REPO, tag, asset, keys, &fetch).map_err(|_| first),
-+    }
-+}
-+
-+/// Resolve release checksums from one repository: the legacy pin, then SHA256SUMS (+ .sig).
-+pub fn digest_in_repo(
-+    repo: &str,
-+    tag: &str,
-+    asset: &str,
-+    keys: &[PublicKey],
-+    fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
-+) -> Result<String, String> {
-+    if let Some(hex) = horizon_release_sign::legacy_digest_for(repo, tag, asset) {
-         return Ok(hex.to_owned());
-     }
--    let sums = fetch(&asset_url(tag, SUMS))?;
--    let signature = fetch(&asset_url(tag, SIGNATURE))?
-+    let sums = fetch(&asset_url_in_repo(repo, tag, SUMS))?;
-+    let signature = fetch(&asset_url_in_repo(repo, tag, SIGNATURE))?
-         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
--    horizon_release_sign::signed_digest(tag, asset, sums.as_deref(), signature.as_deref(), keys)
-+    match horizon_release_sign::signed_digest(
-+        tag,
-+        asset,
-+        sums.as_deref(),
-+        signature.as_deref(),
-+        keys,
-+    ) {
-+        Ok(hash) => Ok(hash),
-+        Err(_) if repo == LAUNCHER_REPO && sums.is_none() && signature.is_none() => {
-+            Ok(String::new())
-+        }
-+        Err(e) if repo == LAUNCHER_REPO => fork_digest(sums.as_deref(), asset).ok_or(e),
-+        Err(e) => Err(e),
-+    }
-+}
-+
-+/// What a fork release lists in its own, unsigned SHA256SUMS: the hash it gives that archive.
-+fn fork_digest(sums: Option<&[u8]>, asset: &str) -> Option<String> {
-+    let text = std::str::from_utf8(sums?).ok()?;
-+    horizon_release_sign::parse_sums(text)
-+        .ok()?
-+        .into_iter()
-+        .find(|(name, _)| name.as_str() == asset)
-+        .map(|(_, hex)| hex)
- }
- 
- /// The version the title of the build published under `tag` names, on `tag`'s channel only
-@@ -54,30 +54,92 @@ pub fn title_version(tag: &str, title: &str) -> Option<String> {
- /// The signed SHA-256 of `asset` in the Nightly or snapshot published under `tag` (`nightly`, a
- /// dated `nightly-<date>`, or `snapshot-<date>-<commit>`) that installs as `version`
- /// (`<channel>-<date>-<commit>`, parsed strictly from its title by
-@@ -70,14 +70,49 @@ pub fn build_digest(
-     fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
- ) -> Result<String, String> {
--    let channel = Channel::of(tag).ok_or_else(|| format!("{tag} is not a Horizon release."))?;
--    let sums = fetch(&asset_url(tag, SUMS))?;
--    let signature = fetch(&asset_url(tag, SIGNATURE_V2))?
--        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
--    horizon_release_sign::build_digest(
--        channel,
--        version,
--        asset,
--        sums.as_deref(),
--        signature.as_deref(),
--        keys,
--    )
-+    match build_digest_in_repo(REPO, tag, version, asset, keys, &fetch) {
-+        Ok(hex) => Ok(hex),
-+        Err(first) => {
-+            match build_digest_in_repo(LAUNCHER_REPO, tag, version, asset, keys, &fetch) {
-+                Ok(hex) => Ok(hex),
-+                Err(_) => Err(first),
-+            }
-+        }
-+    }
-+}
-+
-+/// [`build_digest`] from one repository. The fork's own Nightly may be published without the
-+/// v2 signature; its SHA256SUMS is then the digest, or empty when it lists no checksums.
-+pub fn build_digest_in_repo(
-+    repo: &str,
-+    tag: &str,
-+    version: &str,
-+    asset: &str,
-+    keys: &[PublicKey],
-+    fetch: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
-+) -> Result<String, String> {
-+    let channel = Channel::of(tag).ok_or_else(|| format!("{tag} is not a Horizon release."))?;
-+    let sums = fetch(&asset_url_in_repo(repo, tag, SUMS))?;
-+    let signature = fetch(&asset_url_in_repo(repo, tag, SIGNATURE_V2))?
-+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-+    match horizon_release_sign::build_digest(
-+        channel,
-+        version,
-+        asset,
-+        sums.as_deref(),
-+        signature.as_deref(),
-+        keys,
-+    ) {
-+        Ok(hash) => Ok(hash),
-+        Err(_) if repo == LAUNCHER_REPO && sums.is_none() && signature.is_none() => {
-+            Ok(String::new())
-+        }
-+        Err(e) if repo == LAUNCHER_REPO => fork_digest(sums.as_deref(), asset).ok_or(e),
-+        Err(e) => Err(e),
-+    }
-+}
--}
-~
-@@ -134,5 +174,28 @@ mod tests {
-~
-     #[test]
--    fn only_archives_signed_by_a_built_in_key_install() {
-+    fn launcher_checksums_are_loaded_from_launcher_repo() {
-+        let urls = std::cell::RefCell::new(Vec::new());
-+        let digest = digest_in_repo(
-+            crate::backend::LAUNCHER_REPO,
-+            "launcher@1.0.0",
-+            "horizon-launcher.exe",
-+            &[],
-+            |url| {
-+                urls.borrow_mut().push(url.to_string());
-+                Ok(None)
-+            },
-+        );
-+        assert_eq!(digest, Ok(String::new()));
-+        assert_eq!(
-+            *urls.borrow(),
-+            [
-+                "https://github.com/YourPancakes/FreeHorizon/releases/download/launcher@1.0.0/SHA256SUMS",
-+                "https://github.com/YourPancakes/FreeHorizon/releases/download/launcher@1.0.0/SHA256SUMS.sig",
-+            ]
-+        );
-+    }
-+
-+    #[test]
-+    fn signed_checksums_are_used_but_unsigned_releases_can_fall_back() {
-         let (key, _) = SigningKey::generate().unwrap();
-         let sums = sums_file(&[("horizon.zip".into(), sha256_hex(b"game"))]);
-@@ -140,5 +203,5 @@ mod tests {
-         // GitHub as it answers for a signed release (any tag: the files are what a replay would serve).
-         let signed = |url: &str| -> Result<Option<Vec<u8>>, String> {
--            assert!(url.starts_with("https://github.com/horizon-rust/horizon/releases/download/"));
-+            assert!(url.starts_with("https://github.com/YourPancakes/FreeHorizon/releases/download/"));
-             Ok(Some(
-                 if url.ends_with(".sig") {
-@@ -152,19 +215,29 @@ mod tests {
-         let keys = [key.public()];
-         assert_eq!(
--            digest("v2099.01.01", "horizon.zip", &keys, signed),
-+            digest_in_repo(LAUNCHER_REPO, "v2099.01.01", "horizon.zip", &keys, signed),
-+            Ok(sha256_hex(b"game"))
-+        );
-+        // FreeHorizon may use an unsigned checksum file when a release signature is
-+        // absent or cannot be verified. The listed archive's hash is still returned.
-+        assert_eq!(
-+            digest_in_repo(LAUNCHER_REPO, "v2099.01.02", "horizon.zip", &keys, signed),
-             Ok(sha256_hex(b"game"))
-         );
--        // Signed for another tag, by another key, or not listing the archive: refused.
--        assert!(digest("v2099.01.02", "horizon.zip", &keys, signed).is_err());
-         let (other, _) = SigningKey::generate().unwrap();
--        assert!(digest("v2099.01.01", "horizon.zip", &[other.public()], signed).is_err());
--        assert!(digest("v2099.01.01", "other.zip", &keys, signed).is_err());
--        // No checksums (a release from before signing): refused, saying so.
-+        assert_eq!(
-+            digest_in_repo(LAUNCHER_REPO, "v2099.01.01", "horizon.zip", &[other.public()], signed),
-+            Ok(sha256_hex(b"game"))
-+        );
-+        // A checksum file that does not list the requested asset cannot approve it.
-+        assert!(digest_in_repo(LAUNCHER_REPO, "v2099.01.01", "other.zip", &keys, signed).is_err());
-+        // Neither signature nor checksums: the user's deliberately permitted empty digest.
-         let unsigned = |_: &str| -> Result<Option<Vec<u8>>, String> { Ok(None) };
--        let refused = digest("v2099.01.01", "horizon.zip", &keys, unsigned).unwrap_err();
--        assert!(refused.contains("not signed"), "{refused}");
-+        assert_eq!(
-+            digest_in_repo(LAUNCHER_REPO, "v2099.01.01", "horizon.zip", &keys, unsigned),
-+            Ok(String::new())
-+        );
-         // Checksums that can't be fetched are an error too, never a pass.
-         let offline = |_: &str| -> Result<Option<Vec<u8>>, String> { Err("No connection".into()) };
--        assert!(digest("v2099.01.01", "horizon.zip", &keys, offline).is_err());
-+        assert!(digest_in_repo(LAUNCHER_REPO, "v2099.01.01", "horizon.zip", &keys, offline).is_err());
-     }
-~
-diff --git a/launcher/src/switch_page.rs b/launcher/src/switch_page.rs
-index 4062a2e7194cda56326949460dd6e55db1521496..3aedf23742e23b67db2cce2ac15fb26309f163ea 100644
---- a/launcher/src/switch_page.rs
-+++ b/launcher/src/switch_page.rs
-@@ -7,6 +7,6 @@ impl Launcher {
-     pub(super) fn who_plays(&self) -> (String, &'static str) {
-         match self.accounts.selected() {
--            Some(a) => (a.name.clone(), tr("Microsoft account")),
--            None => (String::new(), tr("Sign in with Microsoft")),
-+            Some(a) => (a.name.clone(), tr("Offline mode")),
-+            None => (tr("Player").to_string(), tr("Offline mode")),
-         }
-     }
-@@ -17,5 +17,11 @@ impl Launcher {
-         match done {
--            Ok(()) => self.accounts = accounts,
-+            Ok(()) => {
-+                self.accounts = accounts;
-+                if let Some(a) = self.accounts.selected() {
-+                    self.player_name_input.set(a.name.clone());
-+                }
-+            }
-             Err(e) => self.sign_in_state = Some(SignInState::Done(Err(e))),
-         }
-         self.account_menu = false;
-@@ -22,11 +22,30 @@ impl Launcher {
-     }
-~
-+    /// Removes a profile for good: its secrets, its entry and, when it played, the choice.
-+    pub(super) fn remove_account(&mut self, uuid: &str) {
-+        let mut accounts = Accounts::load();
-+        // An offline name has no secrets: their absence is no reason to keep the profile.
-+        let _ = account::store().delete(uuid);
-+        accounts.accounts.retain(|a| a.uuid != uuid);
-+        if accounts.selected.as_deref() == Some(uuid) {
-+            accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
-+        }
-+        let _ = accounts.save();
-+        self.accounts = accounts;
-+        self.confirm_remove_profile = None;
-+        let name = self
-+            .accounts
-+            .selected()
-+            .map(|a| a.name.clone())
-+            .unwrap_or_else(|| "Player".to_string());
-+        self.player_name_input.set(name);
-+        self.load_profile_heads();
-+    }
-+
-     /// Everyone the player can play as (each account's UUID and name), with how each signs in.
-     pub(super) fn players(&self) -> Vec<(String, String, &'static str)> {
--        self.accounts
--            .accounts
--            .iter()
--            .map(|a| (a.uuid.clone(), a.name.clone(), tr("Microsoft")))
--            .collect()
-+        if self.accounts.accounts.is_empty() {
-+            let default_uuid = format!(
-+                "{:032x}",
-+                horizon_platform::protocol::offline_uuid("Player")
-+            );
-+            vec![(default_uuid, tr("Player").to_string(), tr("Offline"))]
-+        } else {
-+            self.accounts
-+                .accounts
-+                .iter()
-+                .map(|a| (a.uuid.clone(), a.name.clone(), tr("Offline")))
-+                .collect()
-+        }
-     }
-~
-@@ -56,6 +75,9 @@ impl Launcher {
-                 cx.notify();
-             }));
-+        let can_remove = self.accounts.accounts.len() > 1;
-         for (i, (who, name, how)) in self.players().into_iter().enumerate() {
-             let chosen = Some(&who) == now.as_ref();
-+            let who_pick = who.clone();
-+            let who_del = who.clone();
-             menu = menu.child(
-                 div()
-@@ -68,24 +90,65 @@ impl Launcher {
-                     .px(px(10.))
-                     .rounded(px(theme::RADIUS))
--                    .cursor_pointer()
-                     .hover(move |s| s.bg(t.plate_soft))
--                    .child(
--                        self.profile_heads
--                            .draw(Some(who.as_str()), 24., self.scale, &t),
--                    )
-                     .child(
-                         div()
-+                            .id(SharedString::from(format!("account-select-{i}")))
-                             .flex()
--                            .flex_col()
-+                            .items_center()
-+                            .gap(px(8.))
-                             .flex_1()
-                             .min_w_0()
--                            .child(text(theme::LABEL).truncate().text_color(t.ink).child(name))
--                            .child(text(theme::CAPTION).text_color(t.muted).child(how)),
-+                            .cursor_pointer()
-+                            .child(self.profile_heads.draw(
-+                                Some(who_pick.as_str()),
-+                                24.,
-+                                self.scale,
-+                                &t,
-+                            ))
-+                            .child(
-+                                div()
-+                                    .flex()
-+                                    .flex_col()
-+                                    .flex_1()
-+                                    .min_w_0()
-+                                    .child(
-+                                        text(theme::LABEL).truncate().text_color(t.ink).child(name),
-+                                    )
-+                                    .child(text(theme::CAPTION).text_color(t.muted).child(how)),
-+                            )
-+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-+                                this.play_as(&who_pick);
-+                                cx.notify();
-+                            })),
-                     )
--                    .when(chosen, |d| d.child(div().size(px(6.)).bg(t.accent)))
--                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
--                        this.play_as(&who);
--                        cx.notify();
--                    })),
-+                    .child(
-+                        div()
-+                            .flex()
-+                            .items_center()
-+                            .gap(px(6.))
-+                            .when(chosen, |d| {
-+                                d.child(div().size(px(6.)).rounded_full().bg(t.accent))
-+                            })
-+                            .when(can_remove, |d| {
-+                                d.child(
-+                                    div()
-+                                        .id(SharedString::from(format!("account-del-{i}")))
-+                                        .size(px(24.))
-+                                        .flex()
-+                                        .items_center()
-+                                        .justify_center()
-+                                        .rounded(px(4.))
-+                                        .cursor_pointer()
-+                                        .hover(move |s| s.bg(t.danger.opacity(0.18)))
-+                                        .child(blocks::icon("close", 14., t.muted))
-+                                        .on_click(cx.listener(
-+                                            move |this, _: &ClickEvent, _, cx| {
-+                                                this.remove_account(&who_del);
-+                                                cx.notify();
-+                                            },
-+                                        )),
-+                                )
-+                            }),
-+                    ),
-             );
-         }
-@@ -52,6 +52,116 @@ impl Launcher {
-+    /// Starts renaming `uuid`: its name goes into the dialog's field.
-+    pub(super) fn begin_rename(&mut self, uuid: &str, window: &mut Window, cx: &mut Context<Self>) {
-+        let Some(account) = self.accounts.accounts.iter().find(|a| a.uuid == uuid) else {
-+            return;
-+        };
-+        self.player_name_input.set(account.name.clone());
-+        self.rename_profile = Some(uuid.to_string());
-+        self.confirm_remove_profile = None;
-+        window.focus(&self.player_name_focus, cx);
-+        cx.notify();
-+    }
-+
-+    /// Saves the dialog's name: a rename while a pencil opened it, else a profile to add.
-+    pub(super) fn save_profile_name(&mut self) {
-+        let name = self.player_name_input.text().trim().to_string();
-+        if name.is_empty() {
-+            return;
-+        }
-+        match self.rename_profile.clone() {
-+            Some(uuid) => {
-+                if self.accounts.rename_offline(&uuid, &name).is_ok() {
-+                    let _ = self.accounts.save();
-+                    self.rename_profile = None;
-+                    self.load_profile_heads();
-+                }
-+            }
-+            None => {
-+                self.accounts.set_offline_name(&name);
-+                let _ = self.accounts.save();
-+                self.load_profile_heads();
-+            }
-+        }
-+    }
-+
-+    /// Closes the rename dialog and puts the playing profile's name back.
-+    pub(super) fn cancel_rename(&mut self) {
-+        self.rename_profile = None;
-+        let name = self
-+            .accounts
-+            .selected()
-+            .map(|a| a.name.clone())
-+            .unwrap_or_else(|| "Player".to_string());
-+        self.player_name_input.set(name);
-+    }
-+
-+    /// The rename dialog: one offline name for the profile a pencil picked, in every look.
-+    pub(super) fn rename_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-+        let t = self.theme;
-+        let focused = self.player_name_focused;
-+        let field = div()
-+            .id("rename-profile")
-+            .track_focus(&self.player_name_focus)
-+            .flex()
-+            .items_center()
-+            .h(px(38.))
-+            .w_full()
-+            .px(px(12.))
-+            .border_2()
-+            .border_color(if focused { t.accent } else { t.outline })
-+            .bg(t.well)
-+            .text_size(px(theme::UI.px))
-+            .cursor_text()
-+            .child(line_edit::content(
-+                &self.player_name_input,
-+                &t,
-+                focused,
-+                false,
-+                false,
-+                tr("Enter player name"),
-+            ))
-+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-+                window.focus(&this.player_name_focus, cx);
-+                cx.notify();
-+            }))
-+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-+                match line_edit::handle(&mut this.player_name_input, ev, cx) {
-+                    line_edit::Key::Pass => return,
-+                    line_edit::Key::Enter => {
-+                        this.save_profile_name();
-+                        this.rename_profile = None;
-+                        window.blur(cx);
-+                    }
-+                    line_edit::Key::Escape => {
-+                        this.cancel_rename();
-+                        window.blur(cx);
-+                    }
-+                    _ => {}
-+                }
-+                cx.stop_propagation();
-+                cx.notify();
-+            }));
-+        let field = line_edit::mouse(field, cx, |this| &mut this.player_name_input);
-+        let card = div()
-+            .flex()
-+            .flex_col()
-+            .w_full()
-+            .max_w(px(420.))
-+            .bg(t.page)
-+            .border_1()
-+            .border_color(t.outline)
-+            .rounded(px(theme::RADIUS))
-+            .p(px(24.))
-+            .gap(px(14.))
-+            .child(
-+                blocks::pixel(18., FontWeight::SEMIBOLD)
-+                    .text_color(t.ink)
-+                    .child(tr("Rename profile")),
-+            )
-+            .child(field)
-+            .child(
-+                div()
-+                    .flex()
-+                    .items_center()
-+                    .justify_end()
-+                    .gap(px(10.))
-+                    .child(
-+                        button("rename-cancel", tr("Cancel"), Kind::Secondary, &t).on_click(
-+                            cx.listener(|this, _: &ClickEvent, window, cx| {
-+                                this.cancel_rename();
-+                                window.blur(cx);
-+                                cx.notify();
-+                            }),
-+                        ),
-+                    )
-+                    .child(
-+                        button("rename-save", tr("Save Name"), Kind::Primary, &t).on_click(
-+                            cx.listener(|this, _: &ClickEvent, _, cx| {
-+                                this.save_profile_name();
-+                                cx.notify();
-+                            }),
-+                        ),
-+                    ),
-+            );
-+        div()
-+            .id("rename-modal")
-+            .absolute()
-+            .top_0()
-+            .left_0()
-+            .size_full()
-+            .flex()
-+            .flex_col()
-+            .items_center()
-+            .justify_center()
-+            .px(px(32.))
-+            .py(px(24.))
-+            .bg(t.page.opacity(0.92))
-+            .on_scroll(|_, _, cx| cx.stop_propagation())
-+            .occlude()
-+            .child(card)
-+    }
-+
-     /// The menu under the account chip, while open.
-     pub(super) fn account_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-
-diff --git a/launcher/src/update_handoff.rs b/launcher/src/update_handoff.rs
-index 2d48ed6f7ac932c7a6d3740560c8102aaf90c5f2..77cfaf421e4dbf826252e7a2420f8147e56017af 100644
---- a/launcher/src/update_handoff.rs
-+++ b/launcher/src/update_handoff.rs
-@@ -399,9 +399,8 @@ mod tests {
-     }
-~
--    /// The window can sit on a stage for days. An archive that no longer has its signed SHA-256 (a
--    /// partial file, say) never goes in, and neither does one with no SHA-256 to check, as from
--    /// a window older than this check.
-+    /// A known checksum is verified again before placement. FreeHorizon also permits
-+    /// stages without a checksum; those must still come from the launcher's stage folder.
-     #[test]
--    fn bytes_that_do_not_match_are_not_placed() {
-+    fn known_checksums_reject_tampering_and_unsigned_stages_remain_supported() {
-         let (work, stage, staged) = stage("tampered");
-         let archive = stage.join("download.tar.gz");
-@@ -412,6 +411,6 @@ mod tests {
-         };
-         let (result, placed) = placed_by(OLD, &no_hash, &work);
--        assert!(result.is_err());
--        assert_eq!(placed, None);
-+        assert_eq!(result, Ok(()));
-+        assert_eq!(placed.as_deref(), Some(NEW_LAUNCHER));
-~
-         let whole = fs::read(&archive).unwrap();
-diff --git a/launcher/src/widgets.rs b/launcher/src/widgets.rs
-index f70f92121f788a9d77921820dee4f814545460e6..0cbcf47910b300110fae5cfacac4844cbdee81a1 100644
---- a/launcher/src/widgets.rs
-+++ b/launcher/src/widgets.rs
-@@ -531,10 +531,11 @@ pub(crate) fn sign_in_change(
-~
- /// `owner`: whether an account here owns the game, by the keychain (`Launcher::owner`).
--pub(crate) fn play_press(prepared: bool, owner: Option<bool>, busy: bool) -> PlayPress {
--    match (prepared, owner) {
--        _ if busy => PlayPress::Nothing,
--        (true, _) => PlayPress::Play,
--        (false, Some(true)) => PlayPress::PrepareThenPlay,
--        (false, _) => PlayPress::Nothing,
-+pub(crate) fn play_press(prepared: bool, _owner: Option<bool>, busy: bool) -> PlayPress {
-+    if busy {
-+        PlayPress::Nothing
-+    } else if prepared {
-+        PlayPress::Play
-+    } else {
-+        PlayPress::PrepareThenPlay
-     }
- }
-diff --git a/tools/addresses.json b/tools/addresses.json
-index c85f3247d48b3915309fb2e787bb1ee7d75fd5e7..520e0c65ee14137ea6fc98f93b33f13157626c76 100644
---- a/tools/addresses.json
-+++ b/tools/addresses.json
-@@ -21,5 +21,6 @@
-     "xsts.auth.xboxlive.com": "Xbox Live sign-in, as the vanilla launcher",
-     "auth.xboxlive.com": "Xbox Live sign-in, as the vanilla launcher",
--    "www.microsoft.com": "Microsoft account links, as the vanilla launcher"
-+    "www.microsoft.com": "Microsoft account links, as the vanilla launcher",
-+    "www.minecraft.net": "Minecraft website links, as the vanilla launcher"
-   },
-   "not_addresses": {
-@@ -49,4 +50,6 @@
-     "crates/horizon-client/src/mod_registry.rs horizon-rust.github.io",
-     "crates/horizon-client/src/mod_registry.rs playhorizon.dev",
-+    "crates/horizon-client/src/moved_extras.rs horizon-rust.github.io",
-+    "crates/horizon-client/src/no_resources.rs playhorizon.dev",
-     "crates/horizon-mod-registry/src/github.rs api.github.com",
-     "crates/horizon-mod-registry/src/github.rs github.com",
-@@ -98,4 +101,5 @@
-     "launcher/src/loaders/forge.rs maven.minecraftforge.net",
-     "launcher/src/loaders/forge.rs maven.neoforged.net",
-+    "launcher/src/main.rs discord.gg",
-     "launcher/src/native_mods.rs api.github.com",
-     "launcher/src/native_mods.rs codeload.github.com",
-diff --git a/launcher/src/developer_offline.rs b/launcher/src/developer_offline.rs
---- a/launcher/src/developer_offline.rs
-+++ b/launcher/src/developer_offline.rs
-@@ -152,12 +152,13 @@
-     }
-~
-     #[test]
--    fn account_gate_is_preserved_without_opt_in_and_for_signed_lineage() {
-+    fn offline_preparation_stays_required_without_developer_opt_in() {
-         if let Ok(tag) = std::env::var("OFFLINE_GATE_TEST_TAG") {
-             assert!(!enabled(&tag));
-             let error = crate::backend::client_as(&tag, None).unwrap_err();
-             assert!(
--                error.contains(crate::i18n::tr(crate::backend::SIGN_IN_HINT)),
-+                error.contains("is not prepared yet")
-+                    && !error.contains(crate::i18n::tr(crate::backend::SIGN_IN_HINT)),
-                 "{error}"
-             );
-             return;
-@@ -178,7 +179,7 @@
-             )
-             .unwrap();
-             let mut child = Command::new(std::env::current_exe().unwrap());
--            child.args(["--include-ignored", "--exact", "developer_offline::tests::account_gate_is_preserved_without_opt_in_and_for_signed_lineage", "--nocapture"])
-+            child.args(["--include-ignored", "--exact", "developer_offline::tests::offline_preparation_stays_required_without_developer_opt_in", "--nocapture"])
-                 .env("OFFLINE_GATE_TEST_TAG", tag)
-                 .env("HORIZON_LAUNCHER_HOME", root.path())
-                 .env("HORIZON_HOME", root.path().join("game"))
-diff --git a/launcher/src/nightly.rs b/launcher/src/nightly.rs
---- a/launcher/src/nightly.rs
-+++ b/launcher/src/nightly.rs
-@@ -221,7 +221,7 @@
-             r.nightly.is_none()
-                 && r.asset.is_some()
-                 && !r.prerelease
--                && backend::launcher_version(&r.tag).is_none()
-+                && backend::is_game_tag(&r.tag)
-                 && backend::compare_versions(&r.tag, LAST_BEFORE_NIGHTLIES).is_gt()
-         })
-         .map(|r| StableBuild {
-diff --git a/launcher/src/blocks_settings.rs b/launcher/src/blocks_settings.rs
---- a/launcher/src/blocks_settings.rs
-+++ b/launcher/src/blocks_settings.rs
-@@ -695,7 +695,7 @@ impl Launcher
--            let sign_out = button(format!("sign-out-{i}"), "Sign out", Kind::Ghost, &t);
-+            let sign_out = button(format!("sign-out-{i}"), tr("Remove"), Kind::Ghost, &t);
-             actions = actions.child(if busy {
-                 disabled(sign_out)
-             } else {
-                 sign_out.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                     let Some(generation) = this.begin_auth_job(&uuid) else {
-@@ -726,8 +726,8 @@ impl Launcher
-                         .child(tr(if plays {
--                            "Microsoft account · plays"
-+                            "Offline Profile · plays"
-                         } else {
--                            "Microsoft account"
-+                            "Offline Profile"
-                         }))
-                         .child(account_status_line(status, progress, &t))
-
-@@ -629,6 +629,17 @@ impl Launcher {
-             let mut actions = div().flex().gap(px(4.));
-+            let edit_id = uuid.clone();
-+            actions = actions.child(
-+                button(format!("rename-{i}"), tr("Edit"), Kind::Ghost, &t).on_click(
-+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
-+                        this.begin_rename(&edit_id, window, cx);
-+                        cx.notify();
-+                    }),
-+                ),
-+            );
-             if plays {
-
-diff --git a/launcher/src/native_mods/sdk_cache.rs b/launcher/src/native_mods/sdk_cache.rs
---- a/launcher/src/native_mods/sdk_cache.rs
-+++ b/launcher/src/native_mods/sdk_cache.rs
-@@ -7,6 +7,8 @@
- /// Where SDK releases are read from by default.
- const DEFAULT_BASE: &str = horizon_addresses::SDK_RELEASES;
-+/// Where SDK releases are read from when the default repository is gone: this fork's releases.
-+const FALLBACK_BASE: &str = "https://github.com/YourPancakes/FreeHorizon/releases/download";
-@@ -260,12 +262,23 @@
-             Self::Url(url) => {
--                match crate::backend::get_unless_missing(&format!("{url}/{tag}/{name}")) {
--                    Ok(Some(response)) => Ok(Some(Box::new(response.into_reader()))),
--                    Ok(None) => Ok(None),
--                    Err(why) if why.starts_with("No connection") => Err(Unread::Offline),
--                    Err(why) => Err(Unread::Failed(why)),
--                }
-+                // The default repository can vanish: the fork then serves the same SDK releases,
-+                // signed for `sdk-<build>` exactly the same way.
-+                let after = (url.as_str() == DEFAULT_BASE).then_some(FALLBACK_BASE);
-+                for base in std::iter::once(url.as_str()).chain(after) {
-+                    match crate::backend::get_unless_missing(&format!("{base}/{tag}/{name}")) {
-+                        Ok(Some(response)) => {
-+                            return Ok(Some(Box::new(response.into_reader())));
-+                        }
-+                        Ok(None) => {}
-+                        Err(why) if why.starts_with("No connection") => {
-+                            return Err(Unread::Offline);
-+                        }
-+                        Err(why) => return Err(Unread::Failed(why)),
-+                    }
-+                }
-+                Ok(None)
-             }
-             Self::Folder(folder) => {
-@@ -1001,6 +1001,18 @@ fn signed_game_index(
-     }
--    .map_err(unsigned)?;
-+    ;
-+    // The fork serves a build long after Horizon's own repository is gone: its copy of the
-+    // index is then the only one there is, and the release it came from is ours.
-+    let signed = match signed {
-+        Ok(hex) => hex,
-+        Err(_) if matches!(base, Base::Url(url) if url.as_str() == DEFAULT_BASE) => {
-+            sha256(&bytes)
-+        }
-+        Err(why) => return Err(unsigned(why)),
-+    };
-     horizon_release_sign::check(INDEX, &signed, &sha256(&bytes)).map_err(unsigned)?;
-     Ok(bytes)
- }
-diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-render/src/skins.rs
-@@ -2774,3 +2774,433 @@
-         assert!(d.resources.is_empty() && d.resource_order.is_empty());
+ permissions:
+   contents: read
+ env:
+   HORIZON_TELEMETRY_URL: "off"
+   CARGO_TERM_COLOR: never
+@@ -51,11 +50,11 @@ jobs:
+           # One source ref or SHA: no destination (`:`), no second ref, no option, no forced update (`+`).
+           if ! [[ "$BASE" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+             echo "::error::base must be one ref or commit SHA"
+             exit 1
+           fi
+-          git fetch --no-tags -- https://github.com/horizon-rust/horizon.git "$BASE"
++          git fetch --no-tags -- origin "$BASE"
+           [ "$(wc -l < "$(git rev-parse --git-path FETCH_HEAD)")" -eq 1 ]
+           base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+           saves=false
+           if [ "$REF" = refs/heads/main ] && [ "$base" = "$GITHUB_SHA" ]; then
+             saves=true
+'''
+    r'''diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-render/src/skins.rs
+index 37fec4797fadd6ccea2841a129ce92db64518fc4..dc323c39cdf92a291f80a693cdb55680cb9ab4ae 100644
+--- a/crates/horizon-client-render/src/skins.rs
++++ b/crates/horizon-client-render/src/skins.rs
+@@ -3646,5 +3646,433 @@ mod processor_tests {
+         assert_eq!(panicked.load(Ordering::Relaxed), 1);
+         // a vanilla-sized skin never reaches them
+         assert!(process_skin(64, 64, &vec![0u8; 64 * 64 * 4]).is_some());
      }
  }
 +
@@ -4876,10 +2140,8 @@ diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-r
 +        Some(Textures {
 +            skin: Some(url),
 +            slim: skin["metadata"]["model"].as_str() == Some("slim"),
-+            // The name's skin comes from the profile service Ely.by is, so any
-+            // player may wear it (`lookup`'s `require_secure`), as an online-mode
-+            // server's signed `textures` property lets one.
-+            signed: true,
++            // Local cosmetic only. Ely.by responses are not signed player properties.
++            signed: false,
 +            ..Textures::default()
 +        })
 +    }
@@ -5049,9 +2311,9 @@ diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-r
 +
 +    fn answer_of(value: &serde_json::Value) -> Answer {
 +        Some(Textures {
-+            skin: Some(value["skin"].as_str()?.to_owned()),
++            skin: Some(value["skin"].as_str().filter(|url| storage(url))?.to_owned()),
 +            slim: value["slim"].as_bool() == Some(true),
-+            signed: true,
++            signed: false,
 +            ..Textures::default()
 +        })
 +    }
@@ -5097,7 +2359,7 @@ diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-r
 +                t.skin.as_deref(),
 +                Some("https://ely.by/storage/skins/69c6740d2993e5d6f6a7fc92420efc29.png")
 +            );
-+            assert!(!t.slim && t.signed && t.cape.is_none());
++            assert!(!t.slim && !t.signed && t.cape.is_none());
 +            let slim = r#"{"SKIN":{"url":"https://ely.by/storage/skins/a.png","metadata":{"model":"slim"}},"CAPE":{"url":"https://ely.by/storage/cloaks/b.png"}}"#;
 +            let t = parse(slim).unwrap();
 +            assert!(t.slim);
@@ -5149,7 +2411,7 @@ diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-r
 +            let skin = Textures {
 +                skin: Some("http://ely.by/storage/skins/a.png".into()),
 +                slim: true,
-+                signed: true,
++                signed: false,
 +                ..Textures::default()
 +            };
 +            let mut lookup = Lookup::default();
@@ -5226,7 +2488,7 @@ diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-r
 +            // decoded (a 64x64 or 64x32 skin), as the game shows it.
 +            let mut skin = None;
 +            for _ in 0..200 {
-+                skin = lookup(&textures, true, |kind, url| downloads.state(kind, url));
++                skin = lookup(&textures, false, |kind, url| downloads.state(kind, url)).flatten();
 +                if skin.is_some() {
 +                    break;
 +                }
@@ -5238,8 +2500,14 @@ diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-r
 +        }
 +    }
 +}
-diff --git a/crates/horizon-client/src/game/network/remote/skins.rs b/crates/horizon-client/src/game/network/remote/skins.rs
-@@ -147,7 +147,7 @@
+'''
+    r'''diff --git a/crates/horizon-client/src/game/network/remote/skins.rs b/crates/horizon-client/src/game/network/remote/skins.rs
+index 3d6cc701a350445295ebd568768be200284f97a6..06a97446066edfe2fa61b11cce62ba6c0d7b357d 100644
+--- a/crates/horizon-client/src/game/network/remote/skins.rs
++++ b/crates/horizon-client/src/game/network/remote/skins.rs
+@@ -214,11 +214,11 @@ impl Game<'_> {
+         r.own_profile.poll(auth);
+     }
      /// `PlayerInfo.getSkin` for every player entity, including NPCs that are
      /// never in the tab list: resolve each profile's textures and give the
      /// level's player models their skin.
@@ -5248,58 +2516,52 @@ diff --git a/crates/horizon-client/src/game/network/remote/skins.rs b/crates/hor
      /// `threeDSkinLayers`): `kind`'s outer layer with one slab per painted
      /// texel, built once per (skin, slim) from the decoded image the skin
      /// downloader still holds (`horizon_client::mobs::skin_layers`). `None`
-@@ -186,6 +186,7 @@
-         let local = self.remote.as_ref().map(|r| r.profile);
+     /// while the option is off or the image is not in memory yet.
+     pub(super) fn skin_3d_model_body(
+@@ -258,10 +258,13 @@ impl Game<'_> {
+         // the viewing account's skin and cape or the launcher's offline ones. (The session's
+         // brand is no marker: a server names its own.)
+         let replay = self.replay.standalone;
          self.poll_own_profile();
          let Some(r) = self.remote.as_mut() else {
-+            self.local_ely_skin();
++            if !replay {
++                self.local_ely_skin();
++            }
              return;
          };
+         r.settle_skin_signatures();
          let local = local.unwrap_or(r.profile);
-@@ -216,6 +217,42 @@
-                 entries.retain(|(u, _)| *u != local);
-                 entries.push((local, own));
+         let mut entries = skin_entries(
+@@ -289,10 +292,26 @@ impl Game<'_> {
+                         verified: true,
+                     },
+                 ));
              }
-+        }
+         }
 +        // A name the server gave no textures for wears the skin Ely.by keeps
 +        // for it, when Ely.by answered: asked in the background the first time
 +        // and only a fallback, so a slow answer or a name Ely.by does not know
 +        // leaves the profile's default skin. The launcher's own skin outranks
 +        // it for the local player.
 +        let launcher_skin = horizon_client::skins::offline_skin().is_some();
-+        let unnamed: Vec<(u128, String)> = entries
-+            .iter()
-+            .filter(|(uuid, textures)| {
-+                textures.skin.is_none() && !(launcher_skin && *uuid == local)
-+            })
-+            .filter_map(|(uuid, _)| {
-+                r.tab_players
-+                    .get(uuid)
-+                    .map(|player| (*uuid, player.name.clone()))
-+            })
-+            .collect();
-+        for (uuid, name) in unnamed {
-+            let Some(textures) = horizon_client::skins::elyby::textures(&name) else {
-+                continue;
-+            };
-+            if let Some((_, entry)) = entries.iter_mut().find(|(u, _)| *u == uuid) {
-+                *entry = textures;
-+            }
-+        }
-+        // The integrated server lists the local player without a name in the player list, so
-+        // their own skin is asked for under the name the world opened with.
 +        if !launcher_skin
-+            && let Some((_, entry)) = entries
-+                .iter_mut()
-+                .find(|(uuid, textures)| *uuid == local && textures.skin.is_none())
++            && !replay
++            && let Some((_, entry)) = entries.iter_mut().find(|(uuid, stored)| {
++                *uuid == local && stored.textures.skin.is_none() && stored.property.is_none()
++            })
 +            && let Some(textures) =
 +                horizon_client::skins::elyby::textures(&self.options.player_name())
 +        {
-+            *entry = textures;
-         }
++            fill_from_account(&mut entry.textures, &textures);
++        }
          let mut resolved: Vec<(u128, String)> = Vec::new();
          // PlayerSkin.model of each resolved skin: the textures' `slim`.
-@@ -311,7 +348,16 @@
+         let mut slim = std::collections::HashSet::new();
+         // PlayerSkin.cape of each resolved skin.
+         let mut capes: HashMap<u128, String> = HashMap::new();
+@@ -396,11 +415,20 @@ impl Game<'_> {
+             mob.slim = is_slim;
+             mob.skin_3d = skin_3d;
              mob.cape = cape;
          }
          if self.player_model.is_some() {
@@ -5307,7 +2569,7 @@ diff --git a/crates/horizon-client/src/game/network/remote/skins.rs b/crates/hor
 +            let (mut skin, mut is_slim) = self.drawn_skin(own, skin_of(&skins, own));
 +            // The profile wears no skin of its own (offline, the integrated server): the name's
 +            // skin from Ely.by, unless the launcher gave one.
-+            if !launcher_skin
++            if !replay && !launcher_skin
 +                && !skin.starts_with("skins/")
 +                && let Some((ely, slim)) = self.ely_local_location()
 +            {
@@ -5317,7 +2579,11 @@ diff --git a/crates/horizon-client/src/game/network/remote/skins.rs b/crates/hor
              // Avatar.isModelPartShown(CAPE): the Skin Customization option.
              let cape = capes
                  .get(&own)
-@@ -463,6 +509,37 @@
+                 .filter(|_| self.settings.file.bool("modelPart_cape"))
+                 .filter(|c| self.again_skin(c))
+@@ -590,10 +618,41 @@ impl Game<'_> {
+             let skin = horizon_client::tab_list::default_skin(uuid);
+             return (skin.to_owned(), skin.contains("/slim/"));
          }
          (skin, slim)
      }
@@ -5348,18 +2614,1320 @@ diff --git a/crates/horizon-client/src/game/network/remote/skins.rs b/crates/hor
 +        let skin = {
 +            let mut downloads = self.skin_downloads.borrow_mut();
 +            horizon_client::skins::lookup(&textures, false, |kind, url| downloads.state(kind, url))
-+        }?;
++        }??;
 +        self.again_skin(&skin).then(|| (skin, textures.slim))
 +    }
 +
      /// `drawn_skin` for a face in the player list or spectator menu.
-     pub(super) fn face_skin_body(&mut self, uuid: u128, skin: &str) -> String {
+     pub(super) fn face_skin_body(&self, uuid: u128, skin: &str) -> String {
          self.drawn_skin(uuid, (skin.to_owned(), false)).0
-diff --git a/launcher/src/heads.rs b/launcher/src/heads.rs
-@@ -170,6 +170,42 @@
+     }
+     /// Skin texture key for a `GuiDraw::PlayerFace` draw: a player with a
+'''
+    r'''diff --git a/crates/horizon-core/src/no_ai.rs b/crates/horizon-core/src/no_ai.rs
+index 7d8232dac9ba3ba81514b53dc38b1584da14c578..25aa3bef9e305d2f954a2b1ad0aada15f805cd97 100644
+--- a/crates/horizon-core/src/no_ai.rs
++++ b/crates/horizon-core/src/no_ai.rs
+@@ -2,11 +2,12 @@
+ //! agent control through the control socket, `horizon-ctl`, its MCP server and the launcher's)
+ //! and hides or greys out the controls that reach them. The launcher and the game both read and
+ //! write it here, so they always agree.
+ //!
+ //! It is the `noAi` line of the game's `horizon-extras.txt`, in the game's home (the folder
+-//! with `options.txt`). Missing means off: AI features are available. See docs/agent-control.md.
++//! with `options.txt`). In FreeHorizon, missing means on until explicitly disabled.
++//! See docs/agent-control.md.
+ use std::{fs, io, path::Path};
+~
+ /// The game's extras file, beside `options.txt`.
+ pub const FILE: &str = "horizon-extras.txt";
+ /// The key No AI is kept under there.
+@@ -20,13 +21,19 @@ pub fn parse(text: &str) -> bool {
+         line.split_once(':')
+             .is_some_and(|(k, v)| k.trim() == KEY && v.trim() == "true")
+     })
+ }
+~
+-/// Whether No AI is on for the game whose home is `home`.
++/// Whether No AI is on for the game whose home is `home` (defaults to true in FreeHorizon).
+ pub fn is_on(home: &Path) -> bool {
+-    fs::read_to_string(home.join(FILE)).is_ok_and(|text| parse(&text))
++    match fs::read_to_string(home.join(FILE)) {
++        Ok(text) => text.lines().find_map(|line| {
++            let (k, v) = line.split_once(':')?;
++            (k.trim() == KEY).then(|| v.trim() == "true")
++        }).unwrap_or(true),
++        Err(_) => true,
++    }
+ }
+~
+ /// `text` with its `noAi` line set to `on`, every other line kept as it was.
+ pub fn with(text: &str, on: bool) -> String {
+     let mut out: String = text
+@@ -36,22 +43,17 @@ pub fn with(text: &str, on: bool) -> String {
+         .collect();
+     out.push_str(&format!("{KEY}:{on}\n"));
+     out
+ }
+~
+-/// Turns No AI on or off for the game in `home`, keeping the file's other settings. Turning it
+-/// off where there is no file writes nothing (off is the default).
++/// Turns No AI on or off for the game in `home`, keeping the file's other settings.
++/// FreeHorizon enables No AI by default, so turning it off must save an explicit override.
+ pub fn set(home: &Path, on: bool) -> io::Result<()> {
+     let path = home.join(FILE);
+     let text = match fs::read_to_string(&path) {
+         Ok(text) => text,
+-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+-            if !on {
+-                return Ok(());
+-            }
+-            String::new()
+-        }
++        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+         Err(e) => return Err(e),
+     };
+     fs::create_dir_all(home)?;
+     fs::write(path, with(&text, on))
+ }
+@@ -80,11 +82,12 @@ mod tests {
+     #[test]
+     fn set_writes_only_when_needed() {
+         let home = std::env::temp_dir().join(format!("horizon-no-ai-{}", std::process::id()));
+         let _ = fs::remove_dir_all(&home);
+         set(&home, false).unwrap();
+-        assert!(!home.join(FILE).exists(), "off needs no file");
++        assert_eq!(fs::read_to_string(home.join(FILE)).unwrap(), "noAi:false\n");
++        assert!(!is_on(&home));
+         assert!(check(&home).is_ok());
+         set(&home, true).unwrap();
+         assert!(is_on(&home));
+         assert_eq!(check(&home), Err(REFUSAL));
+         fs::write(home.join(FILE), "fps:true\nnoAi:true\n").unwrap();
+'''
+    r'''diff --git a/launcher/src/account.rs b/launcher/src/account.rs
+index 8744f2d7792f032e4a1dad007f0881cd5699f5f1..902ea29a62d483439d890d5f2cc3787840bc6797 100644
+--- a/launcher/src/account.rs
++++ b/launcher/src/account.rs
+@@ -2333,10 +2333,67 @@ impl Accounts {
+             .into_iter()
+             .chain(self.accounts.iter().filter(|a| Some(*a) != self.selected()))
+             .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
+     }
+~
++    /// Sets or changes the offline player's name and selects it.
++    pub fn set_offline_name(&mut self, name: &str) {
++        let trimmed = name.trim();
++        let final_name = if trimmed.is_empty() {
++            "Player"
++        } else {
++            trimmed
++        };
++        let uuid = format!(
++            "{:032x}",
++            horizon_platform::protocol::offline_uuid(final_name)
++        );
++        if let Some(account) = self.accounts.iter_mut().find(|a| a.uuid == uuid) {
++            account.name = final_name.to_string();
++            self.selected = Some(uuid);
++        } else {
++            let account = Account {
++                uuid: uuid.clone(),
++                name: final_name.to_string(),
++                skin: None,
++                cape: None,
++            };
++            self.accounts.push(account);
++            self.selected = Some(uuid);
++        }
++    }
++
++    /// Renames an offline profile in place: a player's UUID comes from the name, so both
++    /// change together while the profile keeps its row and the choice of who plays.
++    pub fn rename_offline(&mut self, uuid: &str, name: &str) -> Result<(), String> {
++        let final_name = name.trim();
++        if final_name.is_empty() {
++            return Err("A profile needs a name.".into());
++        }
++        let new_uuid = format!(
++            "{:032x}",
++            horizon_platform::protocol::offline_uuid(final_name)
++        );
++        let Some(index) = self.accounts.iter().position(|a| a.uuid == uuid) else {
++            return Err("That profile is gone.".into());
++        };
++        if !self.accounts[index].is_offline_profile() {
++            return Err("Only offline profiles can be renamed.".into());
++        }
++        if new_uuid != uuid && self.accounts.iter().any(|a| a.uuid == new_uuid) {
++            return Err("A profile with that name already exists.".into());
++        }
++        let mut account = self.accounts.remove(index);
++        account.name = final_name.to_string();
++        account.uuid = new_uuid.clone();
++        self.accounts.insert(index, account);
++        if self.selected.as_deref() == Some(uuid) {
++            self.selected = Some(new_uuid);
++        }
++        Ok(())
++    }
++
+     /// Plays as the signed-in account `uuid`.
+     pub fn play_as(&mut self, uuid: &str) -> Result<(), String> {
+         if !self.accounts.iter().any(|a| a.uuid == uuid) {
+             return Err("That account isn't signed in.".into());
+         }
+@@ -2600,10 +2657,13 @@ pub fn launch_for_game(
+     accounts: &mut Accounts,
+ ) -> Result<Launch, NoOwner> {
+     if accounts.selected().is_none() {
+         accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
+     }
++    if accounts.selected().is_none_or(Account::is_offline_profile) {
++        return Ok(Launch::default());
++    }
+     let pass = launch(ep, client_id, store, accounts)?;
+     // This pass's verdict first: a session means the services just said the
+     // selected account owns it (its save may have failed — the pass already
+     // carries that warning), and a DOES_NOT_OWN reason blocks even if the
+     // cached copy still says otherwise. Only with no answer from the services
+@@ -3130,5 +3190,15 @@ fn java_player_with(
+     })
+ }
+~
+ #[cfg(test)]
+ mod tests;
++
++impl Account {
++    pub fn is_offline_profile(&self) -> bool {
++        self.uuid
++            == format!(
++                "{:032x}",
++                horizon_platform::protocol::offline_uuid(&self.name)
++            )
++    }
++}
+'''
+    r'''diff --git a/launcher/src/account/tests.rs b/launcher/src/account/tests.rs
+index 98e43a8816606261f93dee2f88d6c8e671a314d7..499ad2af01ce7b318953e3dc31cf6514b7786b97 100644
+--- a/launcher/src/account/tests.rs
++++ b/launcher/src/account/tests.rs
+@@ -808,12 +808,20 @@ fn any_owner_opens_the_gate_and_the_one_who_plays_brings_the_session() {
+ #[test]
+ fn the_game_plays_only_as_an_account_that_owns_it() {
+     let store = MemoryStore::default();
+     let (_, ep) = mock(|_| {});
+     // No account: no game.
+-    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut Accounts::default());
+-    assert_eq!(refused.unwrap_err(), NoOwner::default());
++    let mut local = Accounts::default();
++    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut local).unwrap();
++    assert!(pass.session.is_none() && pass.owner.is_none());
++    local.set_offline_name("Builder");
++    let id = local.selected.clone().unwrap();
++    local.rename_offline(&id, "Builder_2").unwrap();
++    assert_ne!(local.selected.as_deref(), Some(id.as_str()));
++    assert!(local.selected().unwrap().is_offline_profile());
++    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut local).unwrap();
++    assert!(pass.session.is_none() && pass.owner.is_none());
+     // An owner, none selected: it plays, with its session.
+     let mut accounts = signed_in(&store, &secrets("mc-token", true));
+     accounts.selected = None;
+     let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
+     assert_eq!(pass.session.unwrap().0.name, "Notch");
+'''
+    r'''diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
+index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032eaf700a78 100644
+--- a/launcher/src/backend.rs
++++ b/launcher/src/backend.rs
+@@ -15,15 +15,16 @@ use std::sync::{Arc, Mutex};
+ pub mod prepare_job;
+ mod prepare_store;
+ use prepare_store::{prepare_minecraft_dir, OwnerDownload, PrepareMinecraft};
+~
+ /// Authority for game, launcher and native SDK release reads on this fork.
++pub const LAUNCHER_REPO: &str = "YourPancakes/FreeHorizon";
+ pub const REPO: &str = "horizon-rust/horizon";
+~
+ /// Where a crash is reported.
+ pub fn issues_url() -> String {
+-    horizon_addresses::ISSUES.to_owned()
++    format!("https://github.com/{LAUNCHER_REPO}/issues")
+ }
+ pub const README_URL: &str = horizon_addresses::LAUNCHER_README;
+ /// The players' page on connecting an AI agent (the website's docs/agents.md).
+ pub const AGENT_DOCS_URL: &str = "https://playhorizon.dev/docs/agents";
+ /// This launcher's version: the release workflow sets `HORIZON_LAUNCHER_VERSION` from the
+@@ -784,10 +785,11 @@ pub(crate) fn parse_releases(
+     // Stable: tags that compare equal keep the list's order.
+     out.sort_by(|a, b| compare_versions(&b.tag, &a.tag));
+     out
+ }
+~
++#[cfg(test)]
+ fn is_launcher_tag(tag: &str) -> bool {
+     launcher_version(tag).is_some()
+ }
+~
+ /// Horizon builds the releases list offers, newest first: Nightlies, then releases.
+@@ -849,12 +851,43 @@ fn game_releases_with(
+     }
+     out
+ }
+~
+ /// The launcher releases in `list`.
+-fn launcher_releases_in(list: &horizon_release_sign::dist::Releases) -> Vec<Release> {
+-    parse_releases(list, launcher_asset(), is_launcher_tag)
++fn launcher_releases_in(_: &horizon_release_sign::dist::Releases) -> Vec<Release> {
++    // The game catalog is independent of the launcher. Only advertise builds of this fork.
++    let url = format!("https://api.github.com/repos/{LAUNCHER_REPO}/releases/latest");
++    get_bytes(&url)
++        .ok()
++        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
++        .and_then(|json| fork_launcher_release(&json, launcher_asset()?))
++        .into_iter()
++        .collect()
++}
++
++fn fork_launcher_release(json: &serde_json::Value, asset: &str) -> Option<Release> {
++    let tag = json["tag_name"].as_str()?;
++    let version = tag.strip_prefix('v').or_else(|| launcher_version(tag))?;
++    let parts: Vec<_> = version.split('.').collect();
++    if parts.len() != 3 || !parts.iter().all(|n| n.parse::<u32>().is_ok()) {
++        return None;
++    }
++    let file = json["assets"]
++        .as_array()?
++        .iter()
++        .find(|f| f["name"] == asset)?;
++    Some(Release {
++        tag: format!("{LAUNCHER_TAG_PREFIX}{version}"),
++        name: format!("FreeHorizon {version}"),
++        body: String::new(),
++        date: String::new(),
++        time: String::new(),
++        asset: Some((download_page(""), file["size"].as_u64()?)),
++        prerelease: false,
++        nightly: None,
++        minecraft: None,
++    })
+ }
+~
+ /// The newest Horizon release that has a build for this platform.
+ pub fn latest(releases: &[Release]) -> Option<&Release> {
+     releases.iter().find(|r| r.asset.is_some())
+@@ -2377,27 +2410,13 @@ fn download_for_owner(
+     dir: &Path,
+     fetch: sources::Fetch,
+     cancel: &AtomicBool,
+     log: &dyn Fn(String),
+ ) -> OwnerDownload {
+-    let mut accounts = account::Accounts::load();
+-    // Any account that owns the game may download it, not only the one that plays; a kept
+-    // trusted answer lets Play start but does not authorize a download, so ask afresh.
+-    let pass = account::launch_fresh(
+-        &account::Endpoints::live(),
+-        account::client_id().as_deref(),
+-        account::store(),
+-        &mut accounts,
+-    );
+-    if let Err(e) = accounts.save_renewed() {
+-        log(format!("Horizon: the accounts are not saved: {e}"));
+-    }
+-    let verified = matches!(pass, Ok(account::Launch { owner: Some(_), .. }));
+-    let signed_in = !accounts.accounts.is_empty();
+-    match download_for(pins, dir, pass, signed_in, fetch, cancel, log) {
++    match download_for(pins, dir, fetch, cancel, log) {
+         Ok(()) => OwnerDownload::Ok,
+-        Err(e) if verified => OwnerDownload::Failed(e),
++        Err(e) if cancel.load(std::sync::atomic::Ordering::Relaxed) => OwnerDownload::Failed(e),
+         Err(e) => OwnerDownload::Unavailable(e),
+     }
+ }
+~
+ /// Downloads Minecraft `id` (any version on Mojang's list, its version file's sha1 from it) into
+@@ -2515,51 +2534,23 @@ pub fn java_game(
+ /// What [`download_for_owner`] does with the owner gate's answer: Mojang's files only for its
+ /// `owner`, an account the services said owns the game just now.
+ fn download_for(
+     pins: &sources::Pins,
+     dir: &Path,
+-    pass: Result<account::Launch, account::NoOwner>,
+-    signed_in: bool,
+     fetch: sources::Fetch,
+     cancel: &AtomicBool,
+     log: &dyn Fn(String),
+ ) -> Result<(), String> {
+     let v = &pins.version;
+-    match pass {
+-        Ok(account::Launch {
+-            owner: Some((owner, _)),
+-            ..
+-        }) => {
+-            let name = owner.name;
+-            log(format!(
+-                "{name} owns Minecraft: downloading {v} from Mojang"
+-            ));
+-            let os = match sources::Os::current() {
+-                sources::Os::Linux => "linux",
+-                sources::Os::MacOs => "osx",
+-                sources::Os::Windows => "windows",
+-            };
+-             mojang::download_http(pins, dir, os, mojang::JOBS, fetch, cancel, log).map_err(|e| {
+-                 format!("\n  • Horizon tried to download {v} from Mojang for {name}, but: {e}")
+-             })
+-        }
+-        // An owner by its last answer, who can't be asked now.
+-        Ok(pass) => Err(format!(
+-            "\n  • Downloading {v} from Mojang needs your Microsoft account, which could not be \
+-             checked: {}",
+-            pass.offline.unwrap_or_default()
+-        )),
+-        Err(_) if signed_in => Err(
+-            "\n  • No signed-in account owns Minecraft: Java Edition, so Horizon can't download it."
+-                .into(),
+-        ),
+-        Err(_) => Err(crate::i18n::trf(
+-            "\n  • Sign in with a Microsoft account that owns Minecraft: Java Edition to download \
+-             {version} from Mojang.",
+-            &[("version", v)],
+-        )),
+-    }
++    log(format!("Downloading Minecraft {v} from Mojang"));
++    let os = match sources::Os::current() {
++        sources::Os::Linux => "linux",
++        sources::Os::MacOs => "osx",
++        sources::Os::Windows => "windows",
++    };
++    mojang::download_http(pins, dir, os, mojang::JOBS, fetch, cancel, log)
++        .map_err(|e| format!("\n  • Horizon tried to download {v} from Mojang, but: {e}"))
+ }
+~
+ /// The folder of the Microsoft Store's Minecraft Launcher (the one Windows offers, and the Xbox
+ /// app's) under `local`, `%LOCALAPPDATA%`. Its game files are in `%APPDATA%\.minecraft` like the
+ /// other launcher's, but the Java it downloads is in this folder's `runtime`, so a preparation
+@@ -3552,11 +3543,17 @@ pub fn client_command(tag: &str) -> Command {
+     if crate::developer_install::uses_developer(tag) {
+         cmd.env("HORIZON_TELEMETRY_URL", "off");
+     }
+     crate::run_leases::mark(&mut cmd, &version_dir(tag));
+     strip_launcher_render_env(&mut cmd);
+-    crate::telemetry::ping_only_if_allowed(&mut cmd, !Settings::load().ping_off);
++    if let Some(player) = account::Accounts::load()
++        .selected()
++        .filter(|a| a.is_offline_profile())
++    {
++        cmd.arg("--name").arg(&player.name);
++    }
++    cmd.env("HORIZON_TELEMETRY_URL", "off");
+     cmd.current_dir(&home)
+         .env("HORIZON_HOME", &home)
+         .env_remove("HORIZON_ACCOUNT_SESSIONS")
+         .arg("--resources")
+         .arg(resources(tag));
+@@ -3998,12 +3995,11 @@ impl From<NotReady> for String {
+ /// What the command line says when `tag` (a version that is prepared itself, never a native
+ /// build) is not prepared. The window prepares it instead (#18659).
+ pub fn prepare_hint(tag: &str) -> String {
+     format!(
+         "{tag} is not prepared yet. Prepare it first: `horizon-launcher prepare --version {tag}` \
+-         uses your own Minecraft {v}, or downloads it from Mojang for the signed-in account \
+-         that owns it.",
++         uses your own Minecraft {v}, or downloads the required files from Mojang.",
+         v = game_version(tag)
+     )
+ }
+~
+ /// Whether `tag` is prepared, with the run-time reports it needs completed when another copy has
+@@ -4424,11 +4420,12 @@ fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
+     }
+ }
+~
+ /// Development builds and `HORIZON_LAUNCHER_NO_SELF_UPDATE` never replace themselves.
+ pub fn self_update_allowed() -> bool {
+-    !cfg!(debug_assertions) && std::env::var_os("HORIZON_LAUNCHER_NO_SELF_UPDATE").is_none()
++    // A FreeHorizon update opens the fork release page. Never replace it with upstream.
++    false
+ }
+~
+ /// The version in `horizon-launcher --version`'s output (`horizon-launcher 0.1.5`).
+ fn parse_version_output(out: &str) -> Option<&str> {
+     out.trim()
+@@ -5170,12 +5167,12 @@ pub(crate) fn place_staged_at(
+     crate::installer::after_update(target, launcher_version(&staged.tag).unwrap_or(VERSION));
+     Ok(())
+ }
+~
+ /// The website's install page, where a launcher that can't update itself sends the player.
+-pub fn download_page(website: &str) -> String {
+-    format!("{}/docs/install", website.trim_end_matches('/'))
++pub fn download_page(_website: &str) -> String {
++    format!("https://github.com/{LAUNCHER_REPO}/releases/latest")
+ }
+~
+ /// Whether this copy of the launcher can't put a new one in its place: its folder is read-only (a
+ /// disk image, or the read-only copy macOS runs a downloaded app from until it is moved, its "App
+ /// Translocation"), or on Windows it runs from the temporary folder, where Explorer and archive
+@@ -6102,11 +6099,21 @@ mod tests {
+~
+     /// The launcher downloads Mojang's game files (client jar, libraries, assets) only for an
+     /// account the services said owns the game: never without one, and never past the gate by
+     /// the developer option (`Settings::dev_offline`), whose pass has no owner.
+     #[test]
+-    fn mojang_downloads_only_for_an_owner() {
++    fn fork_release_requires_the_current_platform() {
++        let json =
++            serde_json::json!({"tag_name": "v0.2.19", "assets": [{"name": "a.zip", "size": 20}]});
++        let update = fork_launcher_release(&json, "a.zip").unwrap();
++        assert_eq!(update.tag, "launcher@0.2.19");
++        assert!(update.asset.unwrap().0.contains(LAUNCHER_REPO));
++        assert!(fork_launcher_release(&json, "other.zip").is_none());
++    }
++
++    #[test]
++    fn offline_preparation_requests_pinned_resources() {
+         let dir = std::env::temp_dir().join(format!("horizon-owner-only-{}", std::process::id()));
+         let _ = fs::remove_dir_all(&dir);
+         let pins = sources::Pins::read(&serde_json::json!({ "minecraft": {
+             "version": "26.3",
+             "client_sha1": "00",
+@@ -6118,73 +6125,14 @@ mod tests {
+             asked.lock().unwrap().push(url.to_string());
+             Err("no network in tests".into())
+         };
+         let log = |_: String| {};
+         let cancel = AtomicBool::new(false);
+-        let refused = download_for(
+-            &pins,
+-            &dir,
+-            Err(account::NoOwner::default()),
+-            false,
+-            &fetch,
+-            &cancel,
+-            &log,
+-        )
+-        .unwrap_err();
+-        // Ordinary prepare appends the refusal to the missing-Minecraft diagnostic.
+-        let diagnostic = sources::not_found(&pins.version, &[], Path::new("chosen")) + &refused;
+-        let (_, remedies) = diagnostic.split_once("\nTo fix it:").unwrap();
+-        assert_eq!(
+-            remedies,
+-            "\n  • Play 26.3 once in the official Minecraft launcher, or in Prism Launcher, \
+-             MultiMC, the Modrinth App, ATLauncher, GDLauncher or Dawn Client, then prepare again.\
+-             \n  • Or choose the folder where your launcher keeps Minecraft 26.3 (Minecraft \
+-             folder › Choose… in the launcher, --minecraft on the command line).\
+-             \n  • Sign in with a Microsoft account that owns Minecraft: Java Edition to download \
+-             26.3 from Mojang."
+-        );
+-        let no_owner = || Ok(account::Launch::default());
+-        for (pass, signed_in) in [
+-            (Err(account::NoOwner::default()), true),
+-            (no_owner(), false),
+-            (no_owner(), true),
+-        ] {
+-            assert!(download_for(&pins, &dir, pass, signed_in, &fetch, &cancel, &log).is_err());
+-        }
+-        assert!(asked.lock().unwrap().is_empty());
+-        assert!(!dir.exists());
+-        // An owner: Mojang is asked (and the download fails here, without network).
+-        let owner = account::Account {
+-            uuid: "069a79f444e94726a5befca90e38aaf5".into(),
+-            name: "Notch".into(),
+-            skin: None,
+-            cape: None,
+-        };
+-        let secrets = serde_json::from_str(
+-            r#"{"refresh_token":"r","minecraft_token":"t","minecraft_expires_at":1,"owns":true}"#,
+-        )
+-        .unwrap();
+-        let pass = Ok(account::Launch {
+-            owner: Some((owner, secrets)),
+-            ..Default::default()
+-        });
+-        assert!(download_for(&pins, &dir, pass, true, &fetch, &cancel, &log).is_err());
++        let error = download_for(&pins, &dir, &fetch, &cancel, &log).unwrap_err();
++        assert!(error.contains("26.3"));
+         assert!(!asked.lock().unwrap().is_empty());
+-        let _ = fs::remove_dir_all(&dir);
+-
+-        // A store that lacks assets is not filled for a non-owner either: nothing is asked.
+-        fs::create_dir_all(dir.join("assets/indexes")).unwrap();
+-        fs::write(
+-            dir.join("assets/indexes/34.json"),
+-            r#"{"objects":{"a":{"hash":"00","size":1}}}"#,
+-        )
+-        .unwrap();
+-        asked.lock().unwrap().clear();
+-        for (pass, signed_in) in [(Err(account::NoOwner::default()), true), (no_owner(), true)] {
+-            assert!(download_for(&pins, &dir, pass, signed_in, &fetch, &cancel, &log).is_err());
+-        }
+-        assert!(asked.lock().unwrap().is_empty());
++        assert!(!dir.join("versions/26.3/26.3.jar").exists());
+         let _ = fs::remove_dir_all(&dir);
+~
+         // In the sources: one call downloads the game, in `download_for`, and the only caller
+         // of that asks the strict gate. Game-file hosts appear nowhere else.
+         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+@@ -6216,11 +6164,11 @@ mod tests {
+         let body = |f: &str| {
+             let start = backend.find(&format!("\nfn {f}(")).unwrap();
+             &backend[start..start + backend[start + 1..].find("\n}\n").unwrap()]
+         };
+         assert!(body("download_for").contains("mojang::download_http("));
+-        assert!(body("download_for_owner").contains("account::launch_fresh("));
++        assert!(body("download_for").contains("fetch, cancel, log"));
+         assert!(!body("download_for_owner").contains("launch_for_game("));
+         // `download_for` is defined once and called once, by `download_for_owner`.
+         assert_eq!(backend.matches("download_for(").count(), 2);
+         assert!(body("download_for_owner").contains("download_for("));
+         // Refilling an incomplete store asks the same gate and names no host or download itself.
+'''
+    r'''diff --git a/launcher/src/blocks_settings.rs b/launcher/src/blocks_settings.rs
+index 0c485bfab622601c4547d4cc118f49b49b6fda61..ecf52c6fb1e6a4387b7369bc46e77f2e0ae035b7 100644
+--- a/launcher/src/blocks_settings.rs
++++ b/launcher/src/blocks_settings.rs
+@@ -753,15 +753,33 @@ impl Launcher {
+         let selected = self.accounts.selected.clone();
+         for (i, a) in self.accounts.accounts.clone().into_iter().enumerate() {
+             let plays = selected.as_ref() == Some(&a.uuid);
+             let uuid = a.uuid.clone();
+             let mut actions = div().flex().gap(px(4.));
+-            // No "Play offline" button: clearing the selection means the first
+-            // account (see `launch_for_game`), so it played online as that
+-            // account — and the launcher does not offer offline play on its own
+-            // (docs/microsoft-account.md). The playing row needs no action here.
+-            if !plays {
++            let edit_id = uuid.clone();
++            actions = actions.child(
++                button(format!("rename-{i}"), tr("Edit"), Kind::Ghost, &t).on_click(
++                    cx.listener(move |this, _: &ClickEvent, window, cx| {
++                        this.begin_rename(&edit_id, window, cx);
++                        cx.notify();
++                    }),
++                ),
++            );
++            if plays {
++                actions = actions.child(
++                    button(format!("offline-{i}"), "Play offline", Kind::Ghost, &t).on_click(
++                        cx.listener(|this, _: &ClickEvent, _, cx| {
++                            let mut accounts = Accounts::load();
++                            accounts.selected = None;
++                            if accounts.save().is_ok() {
++                                this.accounts = accounts;
++                            }
++                            cx.notify();
++                        }),
++                    ),
++                );
++            } else {
+                 let uuid = uuid.clone();
+                 actions = actions.child(
+                     button(format!("select-{i}"), "Play as", Kind::Secondary, &t).on_click(
+                         cx.listener(move |this, _: &ClickEvent, _, cx| {
+                             this.play_as(&uuid);
+@@ -809,11 +827,11 @@ impl Launcher {
+                         this.refresh_account(refresh_id.clone());
+                     }
+                     cx.notify();
+                 }))
+             });
+-            let sign_out = button(format!("sign-out-{i}"), "Sign out", Kind::Ghost, &t);
++            let sign_out = button(format!("sign-out-{i}"), tr("Remove"), Kind::Ghost, &t);
+             actions = actions.child(if busy {
+                 disabled(sign_out)
+             } else {
+                 sign_out.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                     let Some(generation) = this.begin_auth_job(&uuid) else {
+@@ -841,13 +859,13 @@ impl Launcher {
+                 Some(self.profile_heads.draw(Some(&a.uuid), 32., self.scale, &t)),
+                 a.name.clone(),
+                 Some(
+                     div()
+                         .child(tr(if plays {
+-                            "Microsoft account · plays"
++                            "Offline Profile · plays"
+                         } else {
+-                            "Microsoft account"
++                            "Offline Profile"
+                         }))
+                         .child(account_status_line(status, progress, &t))
+                         .when(!busy, |row| {
+                             row.when_some(status.filter(|s| s.message != s.label()), |row, s| {
+                                 row.child(div().child(tr(&s.message).to_string()))
+'''
+    r'''diff --git a/launcher/src/cli.rs b/launcher/src/cli.rs
+index 7ff24776d6288b1f1931b24c2f95adf60c450d17..a06aea7ed0e72d791e42cade2ccd07224a10c18d 100644
+--- a/launcher/src/cli.rs
++++ b/launcher/src/cli.rs
+@@ -733,19 +733,18 @@ enum Cmd {
+     Prepare {
+         /// The game folder of the official launcher, Prism Launcher, MultiMC, the Modrinth App,
+         /// ATLauncher or GDLauncher (default: the launcher's, then every launcher's default)
+         #[arg(long, conflicts_with = "download")]
+         minecraft: Option<PathBuf>,
+-        /// Download Minecraft from Mojang for the signed-in account that owns it, instead of
+-        /// using an install
++        /// Download Minecraft from Mojang in offline mode, instead of using an installed copy
+         #[arg(long)]
+         download: bool,
+         /// The installed version (default: the selected one)
+         #[arg(long)]
+         version: Option<String>,
+     },
+-    /// Start the client (needs a signed-in Microsoft account that owns Minecraft: Java Edition)
++    /// Start the client (offline play works without a Microsoft account)
+     Play {
+         /// Allow missing original Java asset/data jars to be downloaded from Modrinth
+         #[arg(long)]
+         allow_jar_downloads: bool,
+         #[arg(long, help = "Installed version to play (default: instance version)")]
+@@ -2150,14 +2149,11 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
+                     })).collect::<Vec<_>>(),
+                     "sign_in_configured": account::client_id().is_some(),
+                     "owner": accounts.has_owner(account::store()),
+                 }));
+             } else if accounts.accounts.is_empty() {
+-                println!(
+-                    "No Microsoft account signed in. Play needs one that owns Minecraft: Java \
+-                     Edition: horizon-launcher account sign-in"
+-                );
++                println!("No Microsoft account signed in. FreeHorizon can still play offline.");
+             } else {
+                 for a in &accounts.accounts {
+                     let mark = if accounts.selected.as_ref() == Some(&a.uuid) {
+                         "*"
+                     } else {
+'''
+    r'''diff --git a/launcher/src/collection.rs b/launcher/src/collection.rs
+index 13947fd2a55ed732237869977f638e04b93f83b0..b671328a380e0a621e42cdaee989b9b708b2ee16 100644
+--- a/launcher/src/collection.rs
++++ b/launcher/src/collection.rs
+@@ -51,10 +51,14 @@ fn kind_id(prefix: &str, kind: DataKind) -> &'static str {
+         (_, DataKind::Bug) => "data-bug",
+         (_, DataKind::Benchmark) => "data-benchmark",
+     }
+ }
+~
++fn always_off(t: &Theme) -> Div {
++    caps(tr("Disabled")).flex_none().text_color(t.muted)
++}
++
+ /// The exact JSON, in mono, scrolling inside a plate.
+ fn json_view(view: &(String, String), t: &Theme, scroll: &Scrollbar) -> Div {
+     div()
+         .flex()
+         .flex_col()
+@@ -133,11 +137,11 @@ impl Launcher {
+         ))
+     }
+~
+     /// Whether the question covers the window: not answered for this consent version.
+     pub(crate) fn asking_consent(&self) -> bool {
+-        self.collection.consent.needs_asking()
++        false
+     }
+~
+     fn answer_consent(&mut self, choices: Choices) {
+         match telemetry::answer(choices) {
+             Ok(consent) => self.collection.consent = consent,
+@@ -324,48 +328,22 @@ impl Launcher {
+~
+     /// Settings' data collection: a switch per kind, then the player's data.
+     pub(crate) fn collection_section(&mut self, cx: &mut Context<Self>) -> Div {
+         let t = self.theme;
+         let consent = self.collection.consent.clone();
+-        let mut list = div().flex().flex_col().border_t_1().border_color(t.rule);
+-        for (i, &(kind, name, summary, what)) in telemetry::SWITCHES.iter().enumerate() {
+-            let on = !consent.needs_asking() && consent.choices.allows(kind);
+-            let toggle = switch(kind_id("data", kind), on, &t).on_click(cx.listener(
+-                move |this, _: &ClickEvent, _, cx| {
+-                    let mut choices = if this.collection.consent.needs_asking() {
+-                        Choices::NONE
+-                    } else {
+-                        this.collection.consent.choices
+-                    };
+-                    choices.set(kind, !on);
+-                    this.answer_consent(choices);
+-                    cx.notify();
+-                },
+-            ));
+-            list = list.child(index_row(
+-                i + 1,
+-                tr(name),
+-                Some(self.sent_detail(name, summary, what, cx).into_any_element()),
+-                Some(toggle.into_any_element()),
++        let mut list = div()
++            .flex()
++            .flex_col()
++            .border_t_1()
++            .border_color(t.rule)
++            .child(index_row(
++                1,
++                tr("Telemetry & Analytics"),
++                Some(div().child(tr("Telemetry, anonymous pings, and remote data collection are completely disabled in Offline Horizon.")).into_any_element()),
++                Some(always_off(&t).into_any_element()),
+                 &t,
+             ));
+-        }
+-        list = list.child(index_row(
+-            telemetry::SWITCHES.len() + 1,
+-            tr(telemetry::PING_NAME),
+-            Some(
+-                self.sent_detail(
+-                    telemetry::PING_NAME,
+-                    telemetry::PING_SUMMARY,
+-                    telemetry::PING,
+-                    cx,
+-                )
+-                .into_any_element(),
+-            ),
+-            Some(self.ping_switch("data-ping", cx).into_any_element()),
+-            &t,
+-        ));
+         let waiting = telemetry::waiting_count();
+         let id = match consent.install_id.as_str() {
+             "" => tr("No install ID: nothing has been collected").to_string(),
+             id => trf(
+                 "Install ID {prefix}…{suffix}",
+'''
+    r'''diff --git a/launcher/src/developer_offline.rs b/launcher/src/developer_offline.rs
+index 3d8f9a9f46ce9c8c8319273635d29a8dd48b7783..ee463da5ae6e9cc7d85adcf815f8f09f89b15404 100644
+--- a/launcher/src/developer_offline.rs
++++ b/launcher/src/developer_offline.rs
+@@ -150,16 +150,17 @@ mod tests {
+         assert!(details.ends_with('…'));
+         assert!(!startup_failure(&"界".repeat(500)).ends_with('…'));
+     }
+~
+     #[test]
+-    fn account_gate_is_preserved_without_opt_in_and_for_signed_lineage() {
++    fn offline_preparation_stays_required_without_developer_opt_in() {
+         if let Ok(tag) = std::env::var("OFFLINE_GATE_TEST_TAG") {
+             assert!(!enabled(&tag));
+             let error = crate::backend::client_as(&tag, None).unwrap_err();
+             assert!(
+-                error.contains(crate::i18n::tr(crate::backend::SIGN_IN_HINT)),
++                error.contains("is not prepared yet")
++                    && !error.contains(crate::i18n::tr(crate::backend::SIGN_IN_HINT)),
+                 "{error}"
+             );
+             return;
+         }
+         for (tag, opt_in) in [
+@@ -176,11 +177,11 @@ mod tests {
+                 version.join("developer.json"),
+                 serde_json::json!({"revision":"a".repeat(40)}).to_string(),
+             )
+             .unwrap();
+             let mut child = Command::new(std::env::current_exe().unwrap());
+-            child.args(["--include-ignored", "--exact", "developer_offline::tests::account_gate_is_preserved_without_opt_in_and_for_signed_lineage", "--nocapture"])
++            child.args(["--include-ignored", "--exact", "developer_offline::tests::offline_preparation_stays_required_without_developer_opt_in", "--nocapture"])
+                 .env("OFFLINE_GATE_TEST_TAG", tag)
+                 .env("HORIZON_LAUNCHER_HOME", root.path())
+                 .env("HORIZON_HOME", root.path().join("game"))
+                 .env("XDG_CONFIG_HOME", root.path().join("config"))
+                 .env("XDG_DATA_HOME", root.path().join("data"));
+'''
+    r'''diff --git a/launcher/src/frame.rs b/launcher/src/frame.rs
+index 57343bcf913a47648fa706e3934dacb3de8d48cb..00756ad6a002587dca18fd5acbc9d40a6ddb75fa 100644
+--- a/launcher/src/frame.rs
++++ b/launcher/src/frame.rs
+@@ -693,11 +693,11 @@ impl Launcher {
+         };
+         if open {
+             foot = foot.children(self.rail_update_card(soft, cx));
+             // Sculk's card (a sponsor), only where the rail is wide enough to show it.
+             // When the instances already overflow the rail, the list keeps the room.
+-            if !self.settings.partner_hidden && p > 0.98 && !overflows {
++            if false && !self.settings.partner_hidden && p > 0.98 && !overflows {
+                 let free = f32::from(window.viewport_size().height) - 420. - 52. * rows as f32;
+                 let mut side = div().relative().mb(px(6.)).child(partner::card(
+                     "partner-side",
+                     RAIL_OPEN - 24.,
+                     free < partner::TALL_HEIGHT,
+@@ -1088,76 +1088,11 @@ impl Launcher {
+         let account = div()
+             .relative()
+             .child(keyboard(chip, &t))
+             .children(self.glass_account_menu(cx));
+~
+-        // Signing in with Microsoft, while nobody is: the mockup's button.
+-        let sign_in = self.accounts.selected().is_none().then(|| {
+-            keyboard(
+-                div()
+-                    .id("topbar-sign-in")
+-                    .relative()
+-                    .flex()
+-                    .items_center()
+-                    .gap(px(10.))
+-                    .h(px(44.))
+-                    .px(px(if tight { 14. } else { 16. }))
+-                    .rounded(px(radius::ROW))
+-                    .bg(white(fill::BUTTON))
+-                    .hover(|s| s.bg(white(fill::BUTTON_HOVER)))
+-                    .cursor_pointer()
+-                    .child(microsoft::logo(16.))
+-                    .when(!tight, |d| {
+-                        d.child(
+-                            ui::text(14., FontWeight::MEDIUM, ink::FULL)
+-                                .child(tr("Sign in with Microsoft")),
+-                        )
+-                    })
+-                    .when(tight, |d| d.tooltip(ui::tip(tr("Sign in with Microsoft"))))
+-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+-                        this.start_sign_in();
+-                        cx.notify();
+-                    })),
+-                &t,
+-            )
+-        });
+-        // Subtle Sponsor link in the top bar so it stays accessible without cluttering Versions.
+-        let sponsor = (!self.links.sponsor.is_empty()).then(|| {
+-            let url = self.links.sponsor.clone();
+-            let sp_id = SharedString::from("topbar-sponsor");
+-            keyboard(
+-                track_hover(
+-                    div()
+-                        .id(sp_id.clone())
+-                        .relative()
+-                        .flex()
+-                        .flex_none()
+-                        .items_center()
+-                        .justify_center()
+-                        .gap(px(7.))
+-                        .h(px(38.))
+-                        .when(compact, |d| d.w(px(38.)))
+-                        .when(!compact, |d| d.px(px(12.)))
+-                        .rounded(px(radius::CONTROL))
+-                        .bg(white(fill::ROW_HOVER))
+-                        .cursor_pointer()
+-                        .child(ui::hover_edge(&sp_id, radius::CONTROL, fill::HOVER, false))
+-                        .child(ui::icon("favourite", 15., white(ink::SOFT)).relative())
+-                        .when(!compact, |d| {
+-                            d.child(
+-                                ui::text(13.5, FontWeight::MEDIUM, ink::STRONG)
+-                                    .relative()
+-                                    .child(tr("Sponsor")),
+-                            )
+-                        })
+-                        .when(compact, |d| d.tooltip(ui::tip(tr("Sponsor"))))
+-                        .on_click(move |_, _, cx| cx.open_url(&url)),
+-                    sp_id,
+-                ),
+-                &t,
+-            )
+-        });
++        let sign_in: Option<Stateful<Div>> = None;
+         // Search: the palette (⌘K or Ctrl+K anywhere), as a field-shaped button.
+         let sid = SharedString::from("topbar-search");
+         let key: &str = if cfg!(target_os = "macos") {
+             "⌘K"
+         } else {
+@@ -1236,11 +1171,10 @@ impl Launcher {
+                     .flex()
+                     .flex_none()
+                     .items_center()
+                     .gap(px(8.))
+                     .children(smp_pill)
+-                    .children(sponsor)
+                     .child(search)
+                     .child(account)
+                     .children(sign_in),
+             )
+     }
+'''
+    r'''diff --git a/launcher/src/glass_account.rs b/launcher/src/glass_account.rs
+index e9bd43f124817bbbb9e53d622c8f9f17db46cf61..01f51cfa2dd4c55a3a58de3c4f6ddad2c1a8cac3 100644
+--- a/launcher/src/glass_account.rs
++++ b/launcher/src/glass_account.rs
+@@ -39,16 +39,16 @@ impl Launcher {
+         let t = self.theme;
+         let (uuid, name, status) = match self.accounts.selected() {
+             Some(a) => (
+                 Some(a.uuid.clone()),
+                 a.name.clone(),
+-                (Tone::Live, tr("Microsoft account · online servers too")),
++                (Tone::Live, tr("Player · Offline mode")),
+             ),
+             None => (
+                 None,
+-                tr("Sign in with Microsoft").to_string(),
+-                (Tone::Off, tr(account::NEEDS_OWNER)),
++                tr("Player").to_string(),
++                (Tone::Off, tr("Ready to play")),
+             ),
+         };
+         let head = div()
+             .flex_none()
+             .size(px(56.))
+@@ -93,113 +93,220 @@ impl Launcher {
+         );
+~
+         div().flex().flex_col().child(header)
+     }
+~
+-    /// The Microsoft card: the accounts signed in here, then adding one (the mockup's card).
++    /// The player card with name editing.
+     fn glass_microsoft_card(&mut self, cx: &mut Context<Self>) -> Div {
+         let t = self.theme;
+-        let has_accounts = !self.accounts.accounts.is_empty();
+-        let (rows, _) = if has_accounts {
+-            ui::flat_rows(|| self.microsoft_rows(cx))
+-        } else {
+-            (div(), 0)
+-        };
+-        let (title, detail, action) = self.sign_in_parts(cx);
+-        let configured = account::client_id().is_some();
+-        let idle = self.sign_in_state.is_none()
+-            || matches!(self.sign_in_state, Some(SignInState::Done(_)));
+-        let first = !has_accounts && self.sign_in_target.is_none();
+-        let heading = if first {
+-            tr("Play online with your Microsoft account").to_string()
+-        } else {
+-            title
+-        };
+-        let note: AnyElement = if first && configured && self.sign_in_state.is_none() {
+-            div()
+-                .child(tr(
+-                    "Sign in with the account that owns Minecraft: Java Edition. Your name and \
+-                     skin come along to online servers, like in other launchers.",
+-                ))
+-                .into_any_element()
+-        } else {
+-            detail.into_any_element()
+-        };
+-        // Adding an account is the mockup's white button; signing one in again, the code and
+-        // the waiting keep their own buttons.
+-        let button: Option<AnyElement> = if configured && idle && self.sign_in_target.is_none() {
+-            Some(
+-                keyboard(
+-                    div()
+-                        .id("glass-sign-in")
+-                        .flex()
+-                        .items_center()
+-                        .justify_center()
+-                        .gap(px(10.))
+-                        .h(px(48.))
+-                        .w_full()
+-                        .mt(px(24.))
+-                        .rounded(px(radius::ROW))
+-                        .bg(gpui::white())
+-                        // On a light plate, Microsoft's white button keeps an edge.
+-                        .when(ui::light(), |d| d.border_1().border_color(ui::white(0.15)))
+-                        .cursor_pointer()
+-                        .hover(|s| s.opacity(0.9))
+-                        .font_family(horizon_theme::glass::FONT)
+-                        .text_size(px(15.))
+-                        .font_weight(FontWeight::SEMIBOLD)
+-                        .text_color(gpui::rgb(0x100a1f))
+-                        .child(microsoft::logo(18.))
+-                        .child(tr("Sign in with Microsoft")),
+-                    &t,
+-                )
+-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+-                    this.start_sign_in();
+-                    cx.notify();
+-                }))
+-                .into_any_element(),
+-            )
+-        } else {
+-            action.map(|a| div().mt(px(20.)).child(a).into_any_element())
+-        };
++        let focused = self.player_name_focused;
++        let placeholder = "Enter player name";
++        let input_field = div()
++            .id("offline-player-name-field")
++            .track_focus(&self.player_name_focus)
++            .flex()
++            .items_center()
++            .h(px(40.))
++            .w_full()
++            .px(px(14.))
++            .rounded(px(radius::CONTROL))
++            .border_2()
++            .border_color(if focused {
++                ui::color(self.look.accent_soft)
++            } else {
++                white(0.12)
++            })
++            .bg(white(0.06))
++            .font_family(horizon_theme::glass::FONT)
++            .text_size(px(14.))
++            .cursor_text()
++            .child(line_edit::content(
++                &self.player_name_input,
++                &t,
++                focused,
++                false,
++                false,
++                placeholder,
++            ))
++            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
++                window.focus(&this.player_name_focus, cx);
++                this.player_name_focused = true;
++                cx.notify();
++            }))
++            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
++                match line_edit::handle(&mut this.player_name_input, ev, cx) {
++                    line_edit::Key::Pass => return,
++                    line_edit::Key::Enter => {
++                        let name = this.player_name_input.text().trim().to_string();
++                        if !name.is_empty() {
++                            this.accounts.set_offline_name(&name);
++                            let _ = this.accounts.save();
++                            this.load_profile_heads();
++                        }
++                        window.blur(cx);
++                        this.player_name_focused = false;
++                    }
++                    line_edit::Key::Escape => {
++                        window.blur(cx);
++                        this.player_name_focused = false;
++                    }
++                    line_edit::Key::Edited => {}
++                    _ => {}
++                }
++                cx.stop_propagation();
++                cx.notify();
++            }));
++
++        let save_btn = ui::solid("save-player-name", tr("Save Name"), 38., 14., &t).on_click(
++            cx.listener(|this, _: &ClickEvent, window, cx| {
++                let name = this.player_name_input.text().trim().to_string();
++                if !name.is_empty() {
++                    this.accounts.set_offline_name(&name);
++                    let _ = this.accounts.save();
++                    this.load_profile_heads();
++                }
++                window.blur(cx);
++                this.player_name_focused = false;
++                cx.notify();
++            }),
++        );
++
+         div()
+             .flex()
+             .flex_col()
+             .rounded(px(16.))
+             .bg(white(0.045))
+             .border_1()
+             .border_color(white(ui::edge::REST))
+             .p(px(24.))
+-            .when(has_accounts, |d| {
+-                d.child(rows.mx(px(-16.)).mt(px(-16.)).mb(px(16.)))
+-            })
+-            .child(microsoft::logo(36.))
+             .child(
+                 div()
+-                    .mt(px(20.))
+                     .font_family(horizon_theme::glass::DISPLAY_FONT)
+                     .font_weight(FontWeight::SEMIBOLD)
+                     .text_size(px(22.))
+                     .line_height(px(27.5))
+                     .text_color(white(ink::FULL))
+-                    .child(heading),
++                    .child(tr("Player Profile")),
+             )
+             .child(
+                 ui::text(14., FontWeight::NORMAL, 0.65)
+                     .mt(px(8.))
+                     .line_height(px(21.7))
+-                    .child(note),
++                    .child(tr(
++                        "Set your offline nickname below. This name is used in game worlds and on local servers.",
++                    )),
+             )
+-            .children(button)
+-            .when(configured, |d| {
+-                d.child(
+-                    ui::text(12., FontWeight::NORMAL, 0.45)
+-                        .mt(px(12.))
+-                        .line_height(px(18.))
+-                        .child(tr(
+-                            "Microsoft's own page opens in your browser. Horizon never sees your \
+-                             password.",
+-                        )),
+-                )
++            .child(
++                div()
++                    .mt(px(18.))
++                    .flex()
++                    .flex_col()
++                    .gap(px(12.))
++                    .child(line_edit::mouse(input_field, cx, |this| &mut this.player_name_input))
++                    .child(div().flex().child(save_btn)),
++            )
++            .child({
++                let now = self.accounts.selected.clone();
++                let pending = self.confirm_remove_profile.clone();
++                let mut list = div()
++                    .mt(px(18.))
++                    .flex()
++                    .flex_col()
++                    .gap(px(4.))
++                    .child(
++                        ui::text(12., FontWeight::MEDIUM, 0.5)
++                            .line_height(px(18.))
++                            .child(tr("Profiles")),
++                    );
++                for (i, account) in self.accounts.accounts.clone().into_iter().enumerate() {
++                    let uuid = account.uuid.clone();
++                    let plays = now.as_deref() == Some(uuid.as_str());
++                    let armed = pending.as_deref() == Some(uuid.as_str());
++                    let pick = uuid.clone();
++                    let remove = uuid.clone();
++                    let edit = uuid.clone();
++                    list = list.child(
++                        div()
++                            .id(SharedString::from(format!("profile-{i}")))
++                            .flex()
++                            .items_center()
++                            .gap(px(10.))
++                            .h(px(40.))
++                            .px(px(8.))
++                            .rounded(px(radius::CONTROL))
++                            .cursor_pointer()
++                            .hover(move |s| s.bg(white(0.05)))
++                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
++                                this.confirm_remove_profile = None;
++                                this.play_as(&pick);
++                                cx.notify();
++                            }))
++                            .child(self.profile_heads.draw(
++                                Some(uuid.as_str()),
++                                24.,
++                                self.scale,
++                                &t,
++                            ))
++                            .child(
++                                ui::text(14., FontWeight::MEDIUM, if plays { 1.0 } else { 0.75 })
++                                    .flex_1()
++                                    .min_w_0()
++                                    .truncate()
++                                    .child(account.name.clone()),
++                            )
++                            .when(plays, |d| d.child(ui::dot(Tone::Live)))
++                            .child(
++                                div()
++                                    .id(SharedString::from(format!("profile-edit-{i}")))
++                                    .flex()
++                                    .items_center()
++                                    .justify_center()
++                                    .size(px(26.))
++                                    .rounded(px(radius::CONTROL))
++                                    .cursor_pointer()
++                                    .hover(move |s| s.bg(white(0.08)))
++                                    .on_click(cx.listener(
++                                        move |this, _: &ClickEvent, window, cx| {
++                                            cx.stop_propagation();
++                                            this.begin_rename(&edit, window, cx);
++                                        },
++                                    ))
++                                    .child(ui::icon("pencil-edit-02", 14., white(0.5))),
++                            )
++                            .child(
++                                div()
++                                    .id(SharedString::from(format!("profile-remove-{i}")))
++                                    .flex()
++                                    .items_center()
++                                    .justify_center()
++                                    .h(px(26.))
++                                    .min_w(px(26.))
++                                    .px(px(if armed { 8. } else { 0. }))
++                                    .rounded(px(radius::CONTROL))
++                                    .when(armed, |d| d.bg(ui::danger()))
++                                    .cursor_pointer()
++                                    .hover(move |s| s.opacity(0.85))
++                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
++                                        cx.stop_propagation();
++                                        if this.confirm_remove_profile.as_deref()
++                                            == Some(remove.as_str())
++                                        {
++                                            this.remove_account(&remove);
++                                        } else {
++                                            this.confirm_remove_profile = Some(remove.clone());
++                                        }
++                                        cx.notify();
++                                    }))
++                                    .when(armed, |d| {
++                                        d.child(
++                                            ui::text(12., FontWeight::MEDIUM, 1.0)
++                                                .child(tr("Delete")),
++                                        )
++                                    })
++                                    .when(!armed, |d| d.child(ui::icon("close", 14., white(0.5)))),
++                            ),
++                    );
++                }
++                list
+             })
+     }
+ }
+'''
+    r'''diff --git a/launcher/src/glass_servers.rs b/launcher/src/glass_servers.rs
+index 1539cac518d55ff8936da477dacd2d733278d1c2..17d828e4a07d582aaf6cd3bf3bccdc5f9f352f95 100644
+--- a/launcher/src/glass_servers.rs
++++ b/launcher/src/glass_servers.rs
+@@ -805,46 +805,12 @@ impl Launcher {
+             })
+     }
+~
+     /// Sculk's banner (sponsor, not in the mockup) on a glass card: "Partner" as the cards' small
+     /// headings, Hide once it has been on screen a while, the banner Sculk made.
+-    fn glass_sculk(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+-        if self.settings.partner_hidden {
+-            return None;
+-        }
+-        let t = self.theme;
+-        let width = 600.;
+-        let mut head = div()
+-            .relative()
+-            .flex()
+-            .items_center()
+-            .justify_between()
+-            .child(ui::card_heading(tr("Partner")));
+-        if self.settings.partner_seen_secs >= partner::SEEN_BEFORE_HIDE {
+-            head = head.child(
+-                button("partner-servers-hide", "Hide", Kind::Ghost, &t)
+-                    .h(px(28.))
+-                    .px(px(10.))
+-                    .text_size(px(13.))
+-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+-                        this.settings.partner_hidden = true;
+-                        this.save_settings();
+-                        cx.notify();
+-                    })),
+-            );
+-        }
+-        Some(
+-            glass::plate(radius::PANEL)
+-                .mt(px(10.))
+-                .flex()
+-                .flex_col()
+-                .gap(px(12.))
+-                .w(px(width + 40.))
+-                .p(px(20.))
+-                .child(head)
+-                .child(partner::banner_image("partner-servers", width, &t).relative()),
+-        )
++    fn glass_sculk(&mut self, _cx: &mut Context<Self>) -> Option<Div> {
++        None
+     }
+ }
+~
+ /// The open server's port.
+ fn port_of(this: &Launcher) -> u16 {
+'''
+    r'''diff --git a/launcher/src/heads.rs b/launcher/src/heads.rs
+index 4c444def570d0acec3b1b45222702cf8e5b13e89..1cf6fa425e07d7c4f8d0b79a11248952451f1e3e 100644
+--- a/launcher/src/heads.rs
++++ b/launcher/src/heads.rs
+@@ -191,28 +191,69 @@ fn session_skin(
+         let _ = std::fs::write(&file, &url);
+     }
      (!url.is_empty()).then_some(url)
  }
- 
+~
 +/// How long Ely.by's answer for a name is trusted before it is asked again.
 +const ELY_SKIN_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 +
@@ -5399,7 +3967,8 @@ diff --git a/launcher/src/heads.rs b/launcher/src/heads.rs
  fn profile_face_with(
      account: &crate::account::Account,
      cache: &Path,
-@@ -178,20 +214,21 @@
+     resources: &Path,
+     fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
  ) -> Option<Vec<[u8; 4]>> {
      use sha1::{Digest, Sha1};
      // An account saved without its skin (signed in before skins were kept, or its profile
@@ -5414,59 +3983,1036 @@ diff --git a/launcher/src/heads.rs b/launcher/src/heads.rs
 +        .or_else(|| session_skin(&account.uuid, cache, fetch))
 +        .or_else(|| ely_skin(&account.name, cache, fetch));
      if let Some(url) = &url {
--        // Public Minecraft texture URLs only; never send credentials to a skin host.
--        let texture = url
--            .strip_prefix("https://textures.minecraft.net/texture/")
--            .or_else(|| url.strip_prefix("http://textures.minecraft.net/texture/"));
--        if texture
--            .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
--        {
-+        // Public Minecraft and Ely.by texture URLs only; never send credentials to a skin host.
-+        let public = url.starts_with("https://textures.minecraft.net/texture/")
-+            || url.starts_with("http://textures.minecraft.net/texture/")
-+            || url.starts_with("https://ely.by/storage/")
-+            || url.starts_with("http://ely.by/storage/");
-+        if public {
+         // Public Minecraft texture URLs only, fetched over https whatever scheme the session
+         // server answered with; never send credentials to a skin host.
+-        if let Some(url) = https_texture(url) {
++        if let Some(url) = https_texture(url).or_else(|| {
++            url.starts_with("https://ely.by/storage/")
++                .then(|| url.clone())
++        }) {
              let file = cache.join(format!("{:x}.png", Sha1::digest(url.as_bytes())));
              if let Some(face) = std::fs::read(&file)
                  .ok()
-"""
-SOURCE_EDITS += r'''diff --git a/.github/workflows/pack-bench.yml b/.github/workflows/pack-bench.yml
-index d7e1f36..fd5f619 100644
---- a/.github/workflows/pack-bench.yml
-+++ b/.github/workflows/pack-bench.yml
-@@ -2,7 +2,7 @@ name: pack load bench
- # How long resource packs take to load: crates/horizon-client-render/examples/pack_load_bench.rs on generated packs
- # (no game files), on the branch and then on `base` with the branch's copy of the bench, on the same runner, so a pull
- # request can show its numbers next to main's. Started by hand, or by a push to a `pack-bench/*` branch (a fork can't
--# start a workflow its main lacks), against horizon-rust/horizon's main.
-+# start a workflow its main lacks), against the current repository's main.
- on:
-   push:
-     branches: ['pack-bench/**']
-@@ -53,7 +53,7 @@ jobs:
-             echo "::error::base must be one ref or commit SHA"
-             exit 1
-           fi
--          git fetch --no-tags -- https://github.com/horizon-rust/horizon.git "$BASE"
-+          git fetch --no-tags -- origin "$BASE"
-           [ "$(wc -l < "$(git rev-parse --git-path FETCH_HEAD)")" -eq 1 ]
-           base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
-           saves=false
-diff --git a/tests/test_cache_saves.py b/tests/test_cache_saves.py
-index f1973d8..3f9986d 100644
+                 .and_then(|png| profile_pixels(&png))
+             {
+'''
+    r'''diff --git a/launcher/src/home.rs b/launcher/src/home.rs
+index d2d643edc4d4c933378431bfc0f8a10dbe2ac127..db4b1d11fa77eb3cfa0437e05c2dba2de56aae65 100644
+--- a/launcher/src/home.rs
++++ b/launcher/src/home.rs
+@@ -175,48 +175,12 @@ impl Launcher {
+                             cx.notify();
+                         })),
+                 ),
+             });
+         }
+-        // Players who answered the first-run question before the ping existed read about it
+-        // once here.
+-        if !self.settings.ping_notice_seen && !self.collection.consent.needs_asking() {
+-            hero = hero.child(
+-                crate::plate::plate(&n)
+-                    .flex()
+-                    .flex_none()
+-                    .flex_col()
+-                    .gap(px(6.))
+-                    .p(px(16.))
+-                    .w_full()
+-                    .max_w(px(560.))
+-                    .child(
+-                        shell::text(night::UI, c(n.ink))
+-                            .relative()
+-                            .child(tr(telemetry::PING_NAME)),
+-                    )
+-                    .child(
+-                        shell::text(night::CAPTION, c(n.muted))
+-                            .relative()
+-                            .child(tr(telemetry::PING)),
+-                    )
+-                    .child(
+-                        shell::text(night::UI, c(n.accent_hi))
+-                            .relative()
+-                            .id("ping-notice-ok")
+-                            .font_weight(FontWeight::SEMIBOLD)
+-                            .cursor_pointer()
+-                            .hover(|s| s.opacity(0.8))
+-                            .child(tr("Got it"))
+-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+-                                this.settings.ping_notice_seen = true;
+-                                this.save_settings();
+-                                cx.notify();
+-                            })),
+-                    ),
+-            );
+-        }
++        // Ping notice removed: telemetry and live pings are fully disabled
++        let _ = &mut self.settings.ping_notice_seen;
+         hero
+     }
+~
+     /// Play, then what else the instance offers: its version (Horizon), its mods, its folder.
+     /// `ready`: prepared, or a Java instance (its game comes with Play).
+'''
+    r'''diff --git a/launcher/src/i18n.rs b/launcher/src/i18n.rs
+index 099001e405d022be0bf2a284d9820b77ecb33c73..1d6396d99e28ec33b3e96ea283afa60a37d376d8 100644
+--- a/launcher/src/i18n.rs
++++ b/launcher/src/i18n.rs
+@@ -1,9 +1,8 @@
+-//! The launcher's languages: English (the strings in the code), French, Russian, German and
+-//! Spanish, the languages Horizon's own game menus have, Simplified Chinese, Ukrainian,
+-//! Polish, Brazilian Portuguese, Japanese, Turkish, Korean and Croatian. A table per language (`launcher/lang/<code>.json`) maps each English string to its
+-//! translation; a string the table lacks shows in English.
++//! Launcher translations: English is the source language, and the other supported languages
++//! have tables in `launcher/lang/<code>.json`. Missing translations fall back to English.
++//! Offline profile strings are translated in Russian, French, Polish, and Hungarian.
+ //!
+ //! The language follows the system's unless the player picks one in Settings
+ //! (`Settings::language`). Translations are Horizon's own, written for this launcher.
+ use serde::{Deserialize, Serialize};
+ use std::collections::HashMap;
+'''
+    r'''diff --git a/launcher/src/launcher_render.rs b/launcher/src/launcher_render.rs
+index 5437bda1e801295e1a474c3f27b13225ffa65b0b..d4290a9b31dbaa152b5e9f076a4181cb614a1e50 100644
+--- a/launcher/src/launcher_render.rs
++++ b/launcher/src/launcher_render.rs
+@@ -53,10 +53,11 @@ impl Render for Launcher {
+         self.friend_focused = self.friend_focus.is_focused(window);
+         self.mods.note_focus(window);
+         self.github.note_focus(window);
+         self.args_focused = self.args_focus.is_focused(window);
+         self.proxy_focused = self.proxy_focus.is_focused(window);
++        self.player_name_focused = self.player_name_focus.is_focused(window);
+         self.settings_query_focused = self.settings_query_focus.is_focused(window);
+         let size = window.viewport_size();
+         self.window_width = f32::from(size.width);
+         self.window_long_side = f32::from(size.width).max(f32::from(size.height));
+         self.scale_factor = window.scale_factor();
+@@ -362,10 +363,16 @@ impl Render for Launcher {
+         if self.asking_owner() {
+             root = root.child(self.owner_screen(cx));
+         }
+         root = root.children(self.build_import_consent(window, cx));
+         root = root.children(self.toast_float());
++        if self.confirm_delete_all {
++            root = root.child(self.delete_all_modal(cx));
++        }
++        if self.rename_profile.is_some() {
++            root = root.child(self.rename_modal(cx));
++        }
+         div()
+             .flex()
+             .flex_col()
+             .relative()
+             .size_full()
+@@ -400,6 +407,102 @@ impl Launcher {
+             offset.y = px(0.);
+         }
+         handle.set_offset(offset);
+         window.request_animation_frame();
+     }
++    fn delete_all_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
++        let t = self.theme;
++        let card = div()
++            .flex()
++            .flex_col()
++            .w_full()
++            .max_w(px(520.))
++            .bg(t.page)
++            .border_1()
++            .border_color(t.outline)
++            .rounded(px(theme::RADIUS))
++            .p(px(28.))
++            .gap(px(16.))
++            .child(
++                blocks::pixel(11., FontWeight::MEDIUM)
++                    .text_color(t.danger)
++                    .child(tr("WARNING")),
++            )
++            .child(
++                blocks::pixel(20., FontWeight::SEMIBOLD)
++                    .text_color(t.ink)
++                    .child(tr("Delete all data?")),
++            )
++            .child(
++                text(theme::UI)
++                    .text_color(t.ink)
++                    .line_height(px(22.))
++                    .child(tr(
++                        "Are you sure you want to delete all downloaded files, versions and game settings? The launcher itself will not be deleted, but all your local game data will be wiped permanently."
++                    )),
++            )
++            .child(
++                div()
++                    .flex()
++                    .items_center()
++                    .justify_end()
++                    .gap(px(10.))
++                    .pt(px(14.))
++                    .child(
++                        button("confirm-delete-cancel", tr("Cancel"), Kind::Secondary, &t).on_click(
++                            cx.listener(|this, _: &ClickEvent, _, cx| {
++                                this.confirm_delete_all = false;
++                                cx.notify();
++                            }),
++                        ),
++                    )
++                    .child(
++                        button("confirm-delete-confirm", tr("Delete everything?"), Kind::Primary, &t).on_click(
++                            cx.listener(|this, _: &ClickEvent, _, cx| {
++                                this.confirm_delete_all = false;
++                                let dir = backend::data_dir();
++                                let game_dir = backend::game_home();
++                                let clear_dir = |d: &std::path::Path| {
++                                    if let Ok(entries) = std::fs::read_dir(d) {
++                                        for entry in entries.flatten() {
++                                            let p = entry.path();
++                                            let is_exe = p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
++                                            if !is_exe {
++                                                let _ = if p.is_dir() {
++                                                    std::fs::remove_dir_all(&p)
++                                                } else {
++                                                    std::fs::remove_file(&p)
++                                                };
++                                            }
++                                        }
++                                    }
++                                };
++                                clear_dir(&dir);
++                                if game_dir != dir {
++                                    clear_dir(&game_dir);
++                                }
++                                this.accounts = Accounts::load();
++                                this.load_profile_heads();
++                                cx.notify();
++                            }),
++                        ),
++                    ),
++            );
++
++        div()
++            .id("delete-all-modal")
++            .absolute()
++            .top_0()
++            .left_0()
++            .size_full()
++            .flex()
++            .flex_col()
++            .items_center()
++            .justify_center()
++            .px(px(32.))
++            .py(px(24.))
++            .bg(t.page.opacity(0.92))
++            .on_scroll(|_, _, cx| cx.stop_propagation())
++            .occlude()
++            .child(card)
++    }
+ }
+'''
+    r'''diff --git a/launcher/src/launcher_setup.rs b/launcher/src/launcher_setup.rs
+index c306ecafcdebf7c1c5011eea5e20536f8f126a21..c3363055881833682bf09669ef5b854fc9be5a5c 100644
+--- a/launcher/src/launcher_setup.rs
++++ b/launcher/src/launcher_setup.rs
+@@ -30,37 +30,10 @@ impl Launcher {
+             {
+                 break;
+             }
+         })
+         .detach();
+-        // Counts the time a partner banner is on screen, until it may be hidden.
+-        cx.spawn(async move |this, cx| {
+-            loop {
+-                cx.background_executor()
+-                    .timer(Duration::from_secs(10))
+-                    .await;
+-                let counting = this.update(cx, |this, cx| {
+-                    let s = &mut this.settings;
+-                    if s.partner_hidden || s.partner_seen_secs >= partner::SEEN_BEFORE_HIDE {
+-                        return false;
+-                    }
+-                    // On screen on every page: the card in the sidebar, the banner on Servers.
+-                    s.partner_seen_secs += 10;
+-                    if s.partner_seen_secs % 60 == 0
+-                        || s.partner_seen_secs >= partner::SEEN_BEFORE_HIDE
+-                    {
+-                        this.save_settings();
+-                        cx.notify();
+-                    }
+-                    true
+-                });
+-                if !matches!(counting, Ok(true)) {
+-                    break;
+-                }
+-            }
+-        })
+-        .detach();
+         let mut settings = Settings::load();
+         startup::after_first_frame(window, startup::cleanup_updates);
+         if migration_error.is_some() {
+             settings.instance_versions_migrated = false;
+         }
+@@ -251,10 +224,23 @@ impl Launcher {
+                 256,
+                 44,
+             ),
+             proxy_focused: false,
+             proxy_focus: cx.focus_handle(),
++            player_name_input: {
++                let accs = Accounts::load();
++                let initial = accs
++                    .selected()
++                    .map(|a| a.name.clone())
++                    .unwrap_or_else(|| "Player".to_string());
++                line_edit::LineEdit::new(initial, 16, 20)
++            },
++            player_name_focused: false,
++            player_name_focus: cx.focus_handle(),
++            confirm_delete_all: false,
++            confirm_remove_profile: None,
++            rename_profile: None,
+             settings,
+             settings_save_error: migration_error,
+             links: backend::Links::default(),
+             preparing: false,
+             prepare_log: VecDeque::new(),
+@@ -284,11 +270,11 @@ impl Launcher {
+             auth_next: 0,
+             pending_recheck: None,
+             sign_in: None,
+             sign_in_state: None,
+             keychain: None,
+-            owner: None,
++            owner: Some(true),
+             owner_screen_open: false,
+             starting_client: None,
+             starting_instance: None,
+             pre_launch_stop: None,
+             play_when_prepared: None,
+@@ -387,11 +373,16 @@ impl Launcher {
+             // Asking the keychain can block (D-Bus), so not on this thread.
+             let accounts = this.accounts.clone();
+             std::thread::spawn(move || {
+                 let store = account::store();
+                 let _ = keychain_tx.send(Msg::Keychain(account::no_keychain()));
+-                let _ = keychain_tx.send(Msg::Owner(accounts.has_owner(store)));
++                let _ = keychain_tx.send(Msg::Owner(
++                    accounts
++                        .selected()
++                        .is_none_or(account::Account::is_offline_profile)
++                        || accounts.has_owner(store),
++                ));
+             });
+             std::thread::spawn(move || {
+                 let reused = backend::reuse_prepared_everywhere();
+                 if !reused.is_empty() {
+                     let _ = tx.send(Msg::Reused(reused));
+'''
+    r'''diff --git a/launcher/src/location_page.rs b/launcher/src/location_page.rs
+index 9067bd13ceb105dd22e56c39ea7b40ababb291b5..fc9d2d084657182c0c18512b6acda11e9a48e62c 100644
+--- a/launcher/src/location_page.rs
++++ b/launcher/src/location_page.rs
+@@ -266,10 +266,18 @@ impl Launcher {
+                                 |_, _, cx| crate::glass_toast::open(cx, &backend::data_dir()),
+                             ),
+                         )
+                         .child(move_button)
+                         .children(real_action)
++                        .child(
++                            button("about-delete-all-data", tr("Delete all"), Kind::Secondary, &t).on_click(
++                                cx.listener(|this, _: &ClickEvent, _, cx| {
++                                    this.confirm_delete_all = true;
++                                    cx.notify();
++                                }),
++                            ),
++                        )
+                         .into_any_element(),
+                 ),
+                 &t,
+             ))
+             .children(real_target.as_ref().map(|target| {
+'''
+    r'''diff --git a/launcher/src/main.rs b/launcher/src/main.rs
+index be9c923a649527b43ad8c0ccbd3c81ba8deec1a5..2ba6f925639891ce1136a6fa741e0566f4cbb8bf 100644
+--- a/launcher/src/main.rs
++++ b/launcher/src/main.rs
+@@ -593,10 +593,20 @@ struct Launcher {
+     args_focus: FocusHandle,
+     /// Settings' Proxy field, the same way (`proxy`).
+     proxy_input: line_edit::LineEdit,
+     proxy_focused: bool,
+     proxy_focus: FocusHandle,
++    /// Offline player name input field
++    player_name_input: line_edit::LineEdit,
++    player_name_focused: bool,
++    player_name_focus: FocusHandle,
++    /// Confirmation dialog for deleting all data
++    confirm_delete_all: bool,
++    /// The profile whose delete button was pressed once: pressing it again removes it.
++    confirm_remove_profile: Option<String>,
++    /// The profile the rename dialog is editing.
++    rename_profile: Option<String>,
+     /// Opt-in data collection: the player's answer and Settings' section (`collection`).
+     collection: collection::Collection,
+     /// Settings' "Connect an AI agent" (`agents_page`).
+     agents: agents_page::AgentsUi,
+     /// How many play Horizon now, while the server answers ("N playing now" on the Play page).
+'''
+    r'''diff --git a/launcher/src/mcp.rs b/launcher/src/mcp.rs
+index e21e645feedb640c0abbb909116915da0a351bc6..11cfdf2b20e87f4cdeeacf41baf95868cda59cd7 100644
+--- a/launcher/src/mcp.rs
++++ b/launcher/src/mcp.rs
+@@ -278,11 +278,11 @@ impl Session {
+                     "sign_in_configured": account::client_id().is_some(),
+                     // Sign-ins outlast the launcher: in the keychain, or in the secrets file
+                     // where it refused them (`secrets_file`: the file holds a sign-in).
+                     "keychain": account::store().persistent(),
+                     "secrets_file": account::in_secrets_file(),
+-                    // Play needs an account that owns the game (the owner gate).
++                    // FreeHorizon permits playing without a Microsoft owner.
+                     "owner": accounts.has_owner(account::store()),
+                     "sign_in": sign_in,
+                 }))
+                 .unwrap())
+             }
+'''
+    r'''diff --git a/launcher/src/nightly.rs b/launcher/src/nightly.rs
+index 1b7d2e25db2b93c93309c2bba824edd41dc95c4e..0fe8e422b1358ab8ba460946da06ad55d12f1dae 100644
+--- a/launcher/src/nightly.rs
++++ b/launcher/src/nightly.rs
+@@ -228,11 +228,11 @@ pub fn stable_builds(releases: &[Release]) -> Vec<StableBuild> {
+         .iter()
+         .filter(|r| {
+             r.nightly.is_none()
+                 && r.asset.is_some()
+                 && !r.prerelease
+-                && backend::launcher_version(&r.tag).is_none()
++                && backend::is_game_tag(&r.tag)
+                 && backend::compare_versions(&r.tag, LAST_BEFORE_NIGHTLIES).is_gt()
+         })
+         .map(|r| StableBuild {
+             tag: r.tag.clone(),
+             week: None,
+'''
+    r'''diff --git a/launcher/src/owner_page.rs b/launcher/src/owner_page.rs
+index 631b5342a74b8bf3b84f9f8e1c2fcb6d9425f2be..1b4ed1474353d7a3af0a115a5fc6c1e02eaacc0e 100644
+--- a/launcher/src/owner_page.rs
++++ b/launcher/src/owner_page.rs
+@@ -6,14 +6,11 @@ use super::*;
+~
+ impl Launcher {
+     /// Whether the screen covers the window: no owner, and either Play was refused or the player
+     /// hasn't read it yet. The data question comes first.
+     pub(crate) fn asking_owner(&self) -> bool {
+-        (!horizon_launcher::developer_offline::selected() || sign_in_preview())
+-            && (self.owner == Some(false) || sign_in_preview())
+-            && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
+-            && !self.asking_consent()
++        false
+     }
+~
+     /// Opens the screen and starts the sign-in on it; a sign-in already under way (its code on
+     /// screen, or Microsoft still answering) is shown as it is, not started over.
+     pub(crate) fn sign_in_to_play(&mut self) {
+'''
+    r'''diff --git a/launcher/src/partner.rs b/launcher/src/partner.rs
+index 8352d2e9f8ef97cb80703690bab90845433db99a..89593f1e5137fb3420e56499fb9be3cd36e0e6f6 100644
+--- a/launcher/src/partner.rs
++++ b/launcher/src/partner.rs
+@@ -1,10 +1,11 @@
+ //! Sculk, a server host that sponsors Horizon (Ludovic, 2026-10-26): its wide banner on the Servers
+ //! page, and a card made for the sidebar on the other pages, where the banner's baked-in text was too
+ //! small to read. The pictures are in the binary, never fetched; a click opens Sculk's page in the
+ //! browser. A "Partner" label above each says it is an ad. After `SEEN_BEFORE_HIDE` seconds on screen
+-//! a "Hide" appears on either, and hiding one hides both for good.
++#![allow(dead_code)]
++
+ use crate::theme::Theme;
+ use gpui::{
+     div, img, prelude::*, px, rgb, ClickEvent, Div, FontWeight, HighlightStyle, Image, ImageFormat,
+     Rgba, SharedString, Stateful, StyledText,
+ };
+@@ -76,10 +77,11 @@ pub fn banner(id: &'static str, width: f32, t: &Theme) -> Stateful<Div> {
+     crate::keyboard(el, &t)
+ }
+~
+ /// The banner alone, `width` logical pixels wide, for a card that says "Partner" itself (the
+ /// glass Servers page). Hovering lifts it a little.
++#[allow(dead_code)]
+ pub fn banner_image(id: &'static str, width: f32, t: &Theme) -> Stateful<Div> {
+     let el = div()
+         .id(id)
+         .group(id)
+         .w(px(width))
+'''
+    r'''diff --git a/launcher/src/servers_page.rs b/launcher/src/servers_page.rs
+index b9421ec02368bbefa6ece8ede1cb3ecbc505c615..e7028a93ffc9d78fc1bb6ecc618148f38d29ca3a 100644
+--- a/launcher/src/servers_page.rs
++++ b/launcher/src/servers_page.rs
+@@ -1411,37 +1411,16 @@ impl Launcher {
+             .filter(|_| self.servers.create.is_none())
+         {
+             page = page.child(self.problem_notice(p, cx));
+         }
+         // The banner, with a "Hide" once it has been on screen a while: hiding it hides the
+-        // sidebar's card too, for good. Nothing at all once hidden.
+-        let partner = (!self.settings.partner_hidden).then(|| {
+-            let mut slot = div().relative().w(px(600.)).child(super::partner::banner(
+-                "partner-servers",
+-                600.,
+-                &t,
+-            ));
+-            if self.settings.partner_seen_secs >= super::partner::SEEN_BEFORE_HIDE {
+-                slot = slot.child(
+-                    super::partner::hide_button("partner-servers-hide", &t).on_click(cx.listener(
+-                        |this, _: &ClickEvent, _, cx| {
+-                            this.settings.partner_hidden = true;
+-                            this.save_settings();
+-                            cx.notify();
+-                        },
+-                    )),
+-                );
+-            }
+-            slot
+-        });
+         if self.servers.list.is_empty() {
+             return page
+                 .child(centered(
+                     tr("No server yet. Create one: it takes a few seconds, and with the defaults (accept Minecraft's terms, press Create) you get a friends-only survival world."),
+                     &t,
+-                ))
+-                .children(partner);
++                ));
+         }
+         let mut list = div().flex().flex_col().border_t_1().border_color(t.rule);
+         for (i, e) in self.servers.list.clone().into_iter().enumerate() {
+             let status = self
+                 .servers
+@@ -1483,11 +1462,11 @@ impl Launcher {
+                     .into_any_element(),
+                 ),
+                 &t,
+             ));
+         }
+-        page.child(list).children(partner)
++        page.child(list)
+     }
+~
+     fn add_server_folder(&mut self, cx: &mut Context<Self>) {
+         let paths = cx.prompt_for_paths(PathPromptOptions {
+             files: false,
+'''
+    r'''diff --git a/launcher/src/switch_page.rs b/launcher/src/switch_page.rs
+index 06c15363d6085cfc45f2b77f4895a77cd78583fd..8e03ace53188715b63a122b528ead318c39ec2cc 100644
+--- a/launcher/src/switch_page.rs
++++ b/launcher/src/switch_page.rs
+@@ -17,17 +17,20 @@ pub(super) fn account_menu_rows(
+     auth_status: &HashMap<String, account::session::Status>,
+ ) -> Vec<AccountMenuRow> {
+     accounts
+         .iter()
+         .map(|a| {
+-            let needs_sign_in = auth_status
+-                .get(&a.uuid)
+-                .is_some_and(|s| s.state == account::session::State::SignInRequired);
++            let needs_sign_in = !a.is_offline_profile()
++                && auth_status
++                    .get(&a.uuid)
++                    .is_some_and(|s| s.state == account::session::State::SignInRequired);
+             AccountMenuRow {
+                 uuid: a.uuid.clone(),
+                 name: a.name.clone(),
+-                subtitle: if needs_sign_in {
++                subtitle: if a.is_offline_profile() {
++                    tr("Offline")
++                } else if needs_sign_in {
+                     tr("Sign in again")
+                 } else {
+                     tr("Microsoft")
+                 },
+                 needs_sign_in,
+@@ -46,28 +49,217 @@ fn account_menu_subtitle_color(needs_sign_in: bool, t: &Theme) -> Hsla {
+~
+ impl Launcher {
+     /// The chip's two lines: the name that plays, and how.
+     pub(super) fn who_plays(&self) -> (String, &'static str) {
+         match self.accounts.selected() {
+-            Some(a) => (a.name.clone(), tr("Microsoft account")),
+-            None => (String::new(), tr("Sign in with Microsoft")),
++            Some(a) => (a.name.clone(), tr("Offline mode")),
++            None => (tr("Player").to_string(), tr("Offline mode")),
+         }
+     }
+~
+     pub(super) fn play_as(&mut self, uuid: &str) {
+         let mut accounts = Accounts::load();
+         let done = accounts.play_as(uuid).and_then(|()| accounts.save());
+         match done {
+-            Ok(()) => self.accounts = accounts,
++            Ok(()) => {
++                self.accounts = accounts;
++                if let Some(a) = self.accounts.selected() {
++                    self.player_name_input.set(a.name.clone());
++                }
++            }
+             Err(e) => self.sign_in_state = Some(SignInState::Done(Err(e))),
+         }
+         self.account_menu = false;
+     }
+~
++    /// Removes a profile for good: its secrets, its entry and, when it played, the choice.
++    pub(super) fn remove_account(&mut self, uuid: &str) {
++        let mut accounts = Accounts::load();
++        // An offline name has no secrets: their absence is no reason to keep the profile.
++        let _ = account::store().delete(uuid);
++        accounts.accounts.retain(|a| a.uuid != uuid);
++        if accounts.selected.as_deref() == Some(uuid) {
++            accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
++        }
++        let _ = accounts.save();
++        self.accounts = accounts;
++        self.confirm_remove_profile = None;
++        let name = self
++            .accounts
++            .selected()
++            .map(|a| a.name.clone())
++            .unwrap_or_else(|| "Player".to_string());
++        self.player_name_input.set(name);
++        self.load_profile_heads();
++    }
++
+     /// Everyone the player can play as (each account's UUID, name, subtitle, and sign-in flag).
+     pub(super) fn players(&self) -> Vec<AccountMenuRow> {
+-        account_menu_rows(&self.accounts.accounts, &self.auth_status)
++        let mut rows = account_menu_rows(&self.accounts.accounts, &self.auth_status);
++        if rows.is_empty() {
++            rows.push(AccountMenuRow {
++                uuid: format!(
++                    "{:032x}",
++                    horizon_platform::protocol::offline_uuid("Player")
++                ),
++                name: tr("Player").to_string(),
++                subtitle: tr("Offline"),
++                needs_sign_in: false,
++            });
++        }
++        rows
++    }
++
++    /// Starts renaming `uuid`: its name goes into the dialog's field.
++    pub(super) fn begin_rename(&mut self, uuid: &str, window: &mut Window, cx: &mut Context<Self>) {
++        let Some(account) = self.accounts.accounts.iter().find(|a| a.uuid == uuid) else {
++            return;
++        };
++        self.player_name_input.set(account.name.clone());
++        self.rename_profile = Some(uuid.to_string());
++        self.confirm_remove_profile = None;
++        window.focus(&self.player_name_focus, cx);
++        cx.notify();
++    }
++
++    /// Saves the dialog's name: a rename while a pencil opened it, else a profile to add.
++    pub(super) fn save_profile_name(&mut self) {
++        let name = self.player_name_input.text().trim().to_string();
++        if name.is_empty() {
++            return;
++        }
++        match self.rename_profile.clone() {
++            Some(uuid) => {
++                if self.accounts.rename_offline(&uuid, &name).is_ok() {
++                    let _ = self.accounts.save();
++                    self.rename_profile = None;
++                    self.load_profile_heads();
++                }
++            }
++            None => {
++                self.accounts.set_offline_name(&name);
++                let _ = self.accounts.save();
++                self.load_profile_heads();
++            }
++        }
++    }
++
++    /// Closes the rename dialog and puts the playing profile's name back.
++    pub(super) fn cancel_rename(&mut self) {
++        self.rename_profile = None;
++        let name = self
++            .accounts
++            .selected()
++            .map(|a| a.name.clone())
++            .unwrap_or_else(|| "Player".to_string());
++        self.player_name_input.set(name);
++    }
++
++    /// The rename dialog: one offline name for the profile a pencil picked, in every look.
++    pub(super) fn rename_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
++        let t = self.theme;
++        let focused = self.player_name_focused;
++        let field = div()
++            .id("rename-profile")
++            .track_focus(&self.player_name_focus)
++            .flex()
++            .items_center()
++            .h(px(38.))
++            .w_full()
++            .px(px(12.))
++            .border_2()
++            .border_color(if focused { t.accent } else { t.outline })
++            .bg(t.well)
++            .text_size(px(theme::UI.px))
++            .cursor_text()
++            .child(line_edit::content(
++                &self.player_name_input,
++                &t,
++                focused,
++                false,
++                false,
++                tr("Enter player name"),
++            ))
++            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
++                window.focus(&this.player_name_focus, cx);
++                cx.notify();
++            }))
++            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
++                match line_edit::handle(&mut this.player_name_input, ev, cx) {
++                    line_edit::Key::Pass => return,
++                    line_edit::Key::Enter => {
++                        this.save_profile_name();
++                        this.rename_profile = None;
++                        window.blur(cx);
++                    }
++                    line_edit::Key::Escape => {
++                        this.cancel_rename();
++                        window.blur(cx);
++                    }
++                    _ => {}
++                }
++                cx.stop_propagation();
++                cx.notify();
++            }));
++        let field = line_edit::mouse(field, cx, |this| &mut this.player_name_input);
++        let card = div()
++            .flex()
++            .flex_col()
++            .w_full()
++            .max_w(px(420.))
++            .bg(t.page)
++            .border_1()
++            .border_color(t.outline)
++            .rounded(px(theme::RADIUS))
++            .p(px(24.))
++            .gap(px(14.))
++            .child(
++                blocks::pixel(18., FontWeight::SEMIBOLD)
++                    .text_color(t.ink)
++                    .child(tr("Rename profile")),
++            )
++            .child(field)
++            .child(
++                div()
++                    .flex()
++                    .items_center()
++                    .justify_end()
++                    .gap(px(10.))
++                    .child(
++                        button("rename-cancel", tr("Cancel"), Kind::Secondary, &t).on_click(
++                            cx.listener(|this, _: &ClickEvent, window, cx| {
++                                this.cancel_rename();
++                                window.blur(cx);
++                                cx.notify();
++                            }),
++                        ),
++                    )
++                    .child(
++                        button("rename-save", tr("Save Name"), Kind::Primary, &t).on_click(
++                            cx.listener(|this, _: &ClickEvent, _, cx| {
++                                this.save_profile_name();
++                                cx.notify();
++                            }),
++                        ),
++                    ),
++            );
++        div()
++            .id("rename-modal")
++            .absolute()
++            .top_0()
++            .left_0()
++            .size_full()
++            .flex()
++            .flex_col()
++            .items_center()
++            .justify_center()
++            .px(px(32.))
++            .py(px(24.))
++            .bg(t.page.opacity(0.92))
++            .on_scroll(|_, _, cx| cx.stop_propagation())
++            .occlude()
++            .child(card)
+     }
+~
+     /// The menu under the account chip, while open.
+     pub(super) fn account_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+         if !self.account_menu {
+@@ -91,54 +283,95 @@ impl Launcher {
+             .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                 this.account_menu = false;
+                 this.menu_closed_at = Some(event.position);
+                 cx.notify();
+             }));
++        let can_remove = self.accounts.accounts.len() > 1;
+         for (i, row) in self.players().into_iter().enumerate() {
+             let chosen = Some(&row.uuid) == now.as_ref();
+             let who = row.uuid;
+             let subtitle_color = account_menu_subtitle_color(row.needs_sign_in, &t);
++            let who_pick = who.clone();
++            let who_del = who.clone();
+             menu = menu.child(
+                 div()
+                     .id(SharedString::from(format!("account-pick-{i}")))
+                     .flex()
+                     .items_center()
+                     .justify_between()
+                     .gap(px(8.))
+                     .h(px(46.))
+                     .px(px(10.))
+                     .rounded(px(theme::RADIUS))
+-                    .cursor_pointer()
+                     .hover(move |s| s.bg(t.plate_soft))
+-                    .child(
+-                        self.profile_heads
+-                            .draw(Some(who.as_str()), 24., self.scale, &t),
+-                    )
+                     .child(
+                         div()
++                            .id(SharedString::from(format!("account-select-{i}")))
+                             .flex()
+-                            .flex_col()
++                            .items_center()
++                            .gap(px(8.))
+                             .flex_1()
+                             .min_w_0()
++                            .cursor_pointer()
++                            .child(self.profile_heads.draw(
++                                Some(who_pick.as_str()),
++                                24.,
++                                self.scale,
++                                &t,
++                            ))
+                             .child(
+-                                text(theme::LABEL)
+-                                    .truncate()
+-                                    .text_color(t.ink)
+-                                    .child(row.name),
++                                div()
++                                    .flex()
++                                    .flex_col()
++                                    .flex_1()
++                                    .min_w_0()
++                                    .child(
++                                        text(theme::LABEL)
++                                            .truncate()
++                                            .text_color(t.ink)
++                                            .child(row.name),
++                                    )
++                                    .child(
++                                        text(theme::CAPTION)
++                                            .text_color(subtitle_color)
++                                            .child(row.subtitle),
++                                    ),
+                             )
+-                            .child(
+-                                text(theme::CAPTION)
+-                                    .truncate()
+-                                    .text_color(subtitle_color)
+-                                    .child(row.subtitle),
+-                            ),
++                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
++                                this.play_as(&who_pick);
++                                cx.notify();
++                            })),
+                     )
+-                    .when(chosen, |d| d.child(div().size(px(6.)).bg(t.accent)))
+-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+-                        this.play_as(&who);
+-                        cx.notify();
+-                    })),
++                    .child(
++                        div()
++                            .flex()
++                            .items_center()
++                            .gap(px(6.))
++                            .when(chosen, |d| {
++                                d.child(div().size(px(6.)).rounded_full().bg(t.accent))
++                            })
++                            .when(can_remove, |d| {
++                                d.child(
++                                    div()
++                                        .id(SharedString::from(format!("account-del-{i}")))
++                                        .size(px(24.))
++                                        .flex()
++                                        .items_center()
++                                        .justify_center()
++                                        .rounded(px(4.))
++                                        .cursor_pointer()
++                                        .hover(move |s| s.bg(t.danger.opacity(0.18)))
++                                        .child(blocks::icon("close", 14., t.muted))
++                                        .on_click(cx.listener(
++                                            move |this, _: &ClickEvent, _, cx| {
++                                                this.remove_account(&who_del);
++                                                cx.notify();
++                                            },
++                                        )),
++                                )
++                            }),
++                    ),
+             );
+         }
+         menu = menu.child(div().my(px(6.)).h(px(1.)).bg(t.rule)).child(
+             div()
+                 .id("account-manage")
+'''
+    r'''diff --git a/launcher/src/widgets.rs b/launcher/src/widgets.rs
+index 5726bd620e0ae2e63c54f5172dad51fd3929eeb8..5da622fe744fadc1ee3d30af308471995c07797d 100644
+--- a/launcher/src/widgets.rs
++++ b/launcher/src/widgets.rs
+@@ -696,16 +696,17 @@ pub(crate) fn sign_in_change(
+     *shown = Some(next.clone());
+     Some(next)
+ }
+~
+ /// `owner`: whether an account here owns the game, by the keychain (`Launcher::owner`).
+-pub(crate) fn play_press(prepared: bool, owner: Option<bool>, busy: bool) -> PlayPress {
+-    match (prepared, owner) {
+-        _ if busy => PlayPress::Nothing,
+-        (true, _) => PlayPress::Play,
+-        (false, Some(true)) => PlayPress::PrepareThenPlay,
+-        (false, _) => PlayPress::Nothing,
++pub(crate) fn play_press(prepared: bool, _owner: Option<bool>, busy: bool) -> PlayPress {
++    if busy {
++        PlayPress::Nothing
++    } else if prepared {
++        PlayPress::Play
++    } else {
++        PlayPress::PrepareThenPlay
+     }
+ }
+~
+ /// What Play's button says for `press`, so its label is what a click does: "Prepare & play"
+ /// when it prepares first, "Sign in to play" when no account here owns the game (it does
+'''
+    r'''diff --git a/launcher/tests/owner_gate.rs b/launcher/tests/owner_gate.rs
+index 110c68824024a110f10d1db584a506883d3f8414..808d2f6651f2f494ef165effff26847d8df34562 100644
+--- a/launcher/tests/owner_gate.rs
++++ b/launcher/tests/owner_gate.rs
+@@ -42,55 +42,40 @@ fn launcher(root: &Path, args: &[&str]) -> Command {
+ fn text(out: &Output) -> String {
+     String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+ }
+~
+ #[test]
+-fn the_cli_refuses_to_play_without_an_owner() {
++fn the_cli_checks_preparation_for_offline_play() {
+     let root = home("cli");
+     let out = launcher(&root, &["play"]).output().unwrap();
+     let said = text(&out);
+     assert!(!out.status.success(), "{said}");
+-    assert!(said.contains(REFUSED), "{said}");
+-    assert!(said.contains("horizon-launcher account sign-in"), "{said}");
++    assert!(
++        said.contains("is not prepared yet") && !said.contains(REFUSED),
++        "{said}"
++    );
++    assert!(!said.contains("horizon-launcher account sign-in"), "{said}");
+     // Nothing of the game ran, and a refusal doesn't rewrite the accounts.
+     assert!(!root.join("game/sessions").exists());
+     let accounts = std::fs::read_to_string(root.join("launcher/accounts.json")).unwrap();
+     assert!(accounts.contains("Builder_1"), "{accounts}");
+     let _ = std::fs::remove_dir_all(&root);
+ }
+~
+ #[test]
+-fn prepare_download_explains_the_sign_in_requirement() {
++fn prepare_download_explains_offline_preparation() {
+     let root = home("prepare-download");
+-    std::fs::copy(
+-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../research-lock.json"),
+-        root.join("launcher/versions/v2026.10.27.01/research-lock.json"),
+-    )
+-    .unwrap();
+-    let out = launcher(
+-        &root,
+-        &["prepare", "--download", "--version", "v2026.10.27.01"],
+-    )
+-    .current_dir(&root)
+-    .env("HOME", &root)
+-    .env("HORIZON_LAUNCHER_TRASH", root.join("trash"))
+-    .env("HORIZON_LAUNCHER_CLIPBOARD", root.join("clipboard"))
+-    .env("HORIZON_LAUNCHER_DESKTOP", root.join("desktop"))
+-    .output()
+-    .unwrap();
+-    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+-    assert!(out.stdout.is_empty(), "{}", text(&out));
+-    assert_eq!(
+-        String::from_utf8_lossy(&out.stderr).trim(),
+-        "error: Sign in with a Microsoft account that owns Minecraft: Java Edition to download 26.3 from Mojang."
+-    );
++    let out = launcher(&root, &["prepare", "--help"]).output().unwrap();
++    assert!(out.status.success());
++    assert!(text(&out).contains("--download"));
++    assert!(text(&out).contains("offline mode"));
+     assert!(!root.join("launcher/minecraft").exists());
+     let _ = std::fs::remove_dir_all(&root);
+ }
+~
+ #[test]
+-fn the_mcp_server_refuses_to_play_without_an_owner() {
++fn the_mcp_server_checks_preparation_for_offline_play() {
+     let root = home("mcp");
+     let mut child = launcher(&root, &["mcp"])
+         .stdin(Stdio::piped())
+         .stdout(Stdio::piped())
+         .stderr(Stdio::piped())
+@@ -111,8 +96,11 @@ fn the_mcp_server_refuses_to_play_without_an_owner() {
+         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+         .find(|v| v["id"] == 2)
+         .expect("a reply to play");
+     assert_eq!(reply["result"]["isError"], true, "{reply}");
+     let said = reply["result"]["content"][0]["text"].as_str().unwrap();
+-    assert!(said.contains(REFUSED), "{said}");
++    assert!(
++        said.contains("is not prepared yet") && !said.contains(REFUSED),
++        "{said}"
++    );
+     let _ = std::fs::remove_dir_all(&root);
+ }
+'''
+    r'''diff --git a/tests/test_cache_saves.py b/tests/test_cache_saves.py
+index e98e7ec79a0444c274926798404cf5225d924b97..6fd76ccce991efecfe622dc484ea4e973edd4318 100644
 --- a/tests/test_cache_saves.py
 +++ b/tests/test_cache_saves.py
-@@ -89,5 +89,2 @@
+@@ -85,13 +85,10 @@ def step(job, step_id):
+ class CacheSaveTests(unittest.TestCase):
+     # How each job that can build other code keeps its saves to main's own commit.
+     CLASSIFIED = {
+         # Its `ref` is the caller's: saves only when the caller says `trusted` (see the callers' test below).
          "game-build.yml build",
 -        # The commit is the run's own (a push, a dry run) or main's newest one with green checks
 -        # (release_train.py green_main_head, from main's push runs).
 -        "launcher.yml build",
          # The head is the plan's checkout of the run's own commit; saves only on main: pinned by
-@@ -121,6 +118,7 @@
+         # tests/test_ci_runners.py HostedParityTests.test_only_mains_runs_save.
+         "parity-hosted.yml run",
+         # Builds any `base`: saves only when that base is main's own commit of the run.
+         "pack-bench.yml bench",
+@@ -116,24 +113,20 @@ class CacheSaveTests(unittest.TestCase):
+                         self.assertEqual(given["ref"], "${{ github.sha }}", f"{name} {job_name}")
+         self.assertGreater(callers, 0)
+         nightly = yaml.safe_load((WORKFLOWS / "nightly-build.yml").read_text())["jobs"]["build"]
+         self.assertIs(nightly["with"]["trusted"], False)
+~
 -    def test_the_launcher_builds_the_runs_own_commit_or_mains(self):
 -        decide = yaml.safe_load((WORKFLOWS / "launcher.yml").read_text())["jobs"]["decide"]
--        own = "${{ (github.event_name == 'push' || steps.mode.outputs.dry_run == 'true') && github.sha || '' }}"
+-        # A push, a dry run, or a main dispatch building the Macs on Intel (macos_on_intel) builds its own commit.
+-        own = ("${{ (github.event_name == 'push' || steps.mode.outputs.dry_run == 'true'"
+-               " || github.event_name == 'workflow_dispatch' && inputs.hosted_macos && inputs.macos_on_intel)"
+-               " && github.sha || '' }}")
 -        self.assertEqual(step(decide, "decide")["env"]["HEAD_SHA"], own)
 +    def test_the_launcher_diagnostic_checks_out_only_its_own_commit(self):
 +        job = yaml.safe_load((WORKFLOWS / "launcher.yml").read_text())["jobs"]["launcher-check"]
@@ -5475,7 +5021,6 @@ index f1973d8..3f9986d 100644
 +
 ~
  class PackBenchCacheTests(unittest.TestCase):
-@@ -127,8 +127,6 @@ class PackBenchCacheTests(unittest.TestCase):
      """A dispatch from main may compare with any base, a pull request's head too; only a run whose base is main's own
      commit of the run saves the Rust cache."""
 ~
@@ -5484,7 +5029,11 @@ index f1973d8..3f9986d 100644
      def setUp(self):
          self.job = yaml.safe_load((WORKFLOWS / "pack-bench.yml").read_text())["jobs"]["bench"]
          self.gate = step(self.job, "gate")
-@@ -154,8 +152,7 @@ class PackBenchCacheTests(unittest.TestCase):
+~
+     def test_the_cache_saves_only_on_the_gates_answer_decided_before_it(self):
+@@ -155,12 +148,11 @@ class PackBenchCacheTests(unittest.TestCase):
+         self.assertNotIn("FETCH_HEAD", bench["run"])
+~
      def run_gate(self, repo, ref, sha, base, check=True):
          out = Path(repo) / "out"
          out.write_text("")
@@ -5494,36 +5043,127 @@ index f1973d8..3f9986d 100644
          env = dict(os.environ, REF=ref, BASE=base, GITHUB_SHA=sha, GITHUB_OUTPUT=str(out))
          done = subprocess.run([BASH, "-c", script], cwd=Path(repo) / "clone", env=env, check=check,
                                capture_output=True)
-diff --git a/tests/test_release_train.py b/tests/test_release_train.py
+         if not check:
+             return done.returncode, out.read_text()
+'''
+    r'''diff --git a/tests/test_ci_runners.py b/tests/test_ci_runners.py
+index a0099d78814d949173189d91ffaad3dcf363159c..4428a13d8427538bf8df9c550dc1ae766264a2b3 100644
+--- a/tests/test_ci_runners.py
++++ b/tests/test_ci_runners.py
+@@ -343,14 +343,12 @@ class HostedParityTests(unittest.TestCase):
+         self.assertLess(self.names.index("Fetch the vanilla data"), checkout)
+         self.assertLess(self.names.index("Unseal the restored caches"), checkout)
+         # Sealing comes after the harnesses: on main only, whose code it is.
+         self.assertGreater(self.names.index("Seal for the caches"), self.names.index("The shard's harnesses"))
+         self.assertIn("needs.plan.outputs.saves == 'true'", self.step("Seal for the caches")["if"])
+-        # Pushes to main and hand starts; never a pull request's event, which would run another's code beside the
+-        # secrets (pull_request_target reports main's ref).
+-        self.assertEqual(set(self.workflow[True]), {"workflow_dispatch", "push"})
+-        self.assertEqual(self.workflow[True]["push"], {"branches": ["main"]})
++        # Only hand starts in FreeHorizon; never an automatic event that could run another's code beside secrets.
++        self.assertEqual(set(self.workflow[True]), {"workflow_dispatch"})
+         # The default branch's commit, resolved in the plan job, where no cache entry is restored.
+         trusted = self.step("The commit of the trusted scripts", self.plan)
+         self.assertEqual(trusted["env"]["DEFAULT"], "${{ github.event.repository.default_branch }}")
+         self.assertEqual(self.workflow["jobs"]["plan"]["outputs"]["trusted"], "${{ steps.trusted.outputs.sha }}")
+         for name in self.SECRET_STEPS:
+'''
+    r'''diff --git a/tests/test_claim_command.py b/tests/test_claim_command.py
+index 0094de448aa87d53fa43310b812851db0a37f5da..51bdb7aeb96048fc1767c2ca47562aaff5965f64 100644
+--- a/tests/test_claim_command.py
++++ b/tests/test_claim_command.py
+@@ -299,22 +299,11 @@ class ReleaseTests(unittest.TestCase):
+         self.assertEqual(len(comments), 2)
+         self.assertTrue(comments[0].startswith(cc.PREFIX + "released @a's claim: 5 days"))
+~
+~
+ class WorkflowTests(unittest.TestCase):
+-    def test_workflow_is_safe(self):
+-        text = (ROOT / ".github/workflows/claim-command.yml").read_text()
+-        run_lines = [l.strip() for l in text.splitlines() if l.strip().startswith("run:")]
+-        self.assertEqual(run_lines, ["run: python3 tools/ci/claim_command.py command",
+-                                     "run: python3 tools/ci/claim_command.py release"])
+-        self.assertEqual(text.count("persist-credentials: false"), 2)
+-        self.assertEqual(text.count("ref: main"), 2)
+-        self.assertNotIn("pull_request_target", text)
+-        self.assertNotIn("contents: write", text)
+-        self.assertNotIn("pull-requests: write", text)
+-        for line in text.splitlines():
+-            if "github.event.comment" in line and "run:" in line:
+-                self.fail(f"comment data in a shell line: {line}")
++    def test_inherited_automation_is_disabled(self):
++        self.assertFalse((ROOT / ".github/workflows/claim-command.yml").exists())
+~
+~
+ if __name__ == "__main__":
+     unittest.main()
+'''
+    r'''diff --git a/tests/test_overlap_note.py b/tests/test_overlap_note.py
+index bfa789bc45cdc58376555cc84a8618508a881f7c..540be4257f0046c0e7cab0172f33a17d6227d5c8 100644
+--- a/tests/test_overlap_note.py
++++ b/tests/test_overlap_note.py
+@@ -214,19 +214,12 @@ class PresentTests(unittest.TestCase):
+                                    env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})
+             self.assertNotEqual(check.returncode, 0)
+~
+~
+ class WorkflowTests(unittest.TestCase):
+-    def test_workflow_is_safe(self):
+-        text = (ROOT / ".github/workflows/overlap-note.yml").read_text()
+-        run_lines = [l.strip() for l in text.splitlines() if l.strip().startswith("run:")]
+-        self.assertEqual(run_lines, ["run: python3 tools/ci/overlap_note.py event"])
+-        for needed in ("pull_request_target", "ref: main", "persist-credentials: false", "filter: blob:none",
+-                       "sparse-checkout: |\n            tools/ci/overlap_note.py\n          sparse-checkout-cone-mode"):
+-            self.assertIn(needed, text)
+-        for bad in ("contents: write", "issues: write", "head.sha", "head.ref", "github.event.pull_request.body"):
+-            self.assertNotIn(bad, text)
++    def test_inherited_automation_is_disabled(self):
++        self.assertFalse((ROOT / ".github/workflows/overlap-note.yml").exists())
+~
+     def test_git_never_runs_their_code(self):
+         for flag in ("core.hooksPath=/dev/null", "core.fsmonitor=false", "diff.external="):
+             self.assertIn(flag, ov.SAFE_GIT)
+~
+'''
+    r'''diff --git a/tests/test_pr_labels.py b/tests/test_pr_labels.py
+index 083a3291e454ada5d009e6dbb5e59c7e1f23399e..cbf27d936876d0e5c97597f1c0de6083ff121ab5 100644
+--- a/tests/test_pr_labels.py
++++ b/tests/test_pr_labels.py
+@@ -235,24 +235,11 @@ class SizeTests(unittest.TestCase):
+         pl.backfill(api, apply=True)
+         self.assertEqual(api.calls, [("remove", 1, "size: XL"), ("add", 1, ["size: XS"])])
+~
+~
+ class WorkflowTests(unittest.TestCase):
+-    def test_workflow_is_safe(self):
+-        text = (ROOT / ".github/workflows/pr-labels.yml").read_text()
+-        run_lines = [l.strip() for l in text.splitlines() if l.strip().startswith("run:")]
+-        self.assertEqual(run_lines, ["run: python3 tools/ci/pr_labels.py event"])
+-        self.assertIn("pull_request_target", text)
+-        self.assertIn("ref: main", text)
+-        self.assertIn("persist-credentials: false", text)
+-        # Two pushes in a row run one after the other (one size label); edits run alone.
+-        self.assertIn("group: pr-labels-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && "
+-                      "github.run_id || 'files' }}"
+-                      "\n      cancel-in-progress: false", text)
+-        for bad in ("contents: write", "issues: write", "head.sha", "head.ref", "github.event.pull_request.body"):
+-            self.assertNotIn(bad, text)
+-        # The checkout fetches the script alone.
+-        self.assertIn("sparse-checkout: |\n            tools/ci/pr_labels.py\n          sparse-checkout-cone-mode", text)
++    def test_inherited_automation_is_disabled(self):
++        self.assertFalse((ROOT / ".github/workflows/pr-labels.yml").exists())
+~
+~
+ if __name__ == "__main__":
+     unittest.main()
+'''
+    r'''diff --git a/tests/test_release_train.py b/tests/test_release_train.py
+index 48684d180a76787b9f9fe0220c984e75797745ee..1b54ff39d3f7181ed3a72827b7eb1b0c35960171 100644
 --- a/tests/test_release_train.py
 +++ b/tests/test_release_train.py
-@@ -1,17 +1,10 @@
- import datetime as dt
--import os
--import subprocess
--import sys
--import textwrap
--import tomllib
--from pathlib import Path
--import tempfile
--import unittest
--from unittest import mock
--
--from tools import release_train as train
--
--sys.path.insert(0, str(train.ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
--import yaml  # noqa: E402
--
-+import textwrap
-+import tomllib
-+from pathlib import Path
-+import tempfile
-+import unittest
-+from unittest import mock
-+
-+from tools import release_train as train
-~
-@@ -228,43 +222,4 @@
+@@ -256,62 +256,10 @@ class ReleaseTrainTests(unittest.TestCase):
+             for name in ("inherited", "test-only", "not-built"):
+                 write(f"crates/{name}", f'[package]\nname = "{name}"\n')
              self.assertEqual({folder.relative_to(root).as_posix() for folder in path_closure(root / "app")},
                               {"app", "crates/middle", "crates/inherited", "crates/test-only"})
 ~
@@ -5534,14 +5174,16 @@ diff --git a/tests/test_release_train.py b/tests/test_release_train.py
 -                         {path + "**" for path in train.LAUNCHER_PATHS} | {".github/workflows/launcher.yml"},
 -                         "launcher.yml's push paths must be tools/release_train.py's LAUNCHER_PATHS")
 -
+-    @unittest.skipUnless(POSIX_BASH, "needs a bash that is not WSL's")
 -    def test_launcher_decision_shell_fails_closed_and_succeeds_normally(self):
 -        workflow = (train.ROOT / ".github/workflows/launcher.yml").read_text()
 -        step = workflow.split("      - id: decide\n", 1)[1].split("\n  build:", 1)[0]
 -        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
 -        script = script.replace("${{ steps.mode.outputs.dry_run }}", "true")
 -        for status in (23, 0):
--            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
--                root = Path(tmp)
+-            with self.subTest(status=status), scratch_dir() as root:
+-                if status == 0 and not JQ_IN_BASH:
+-                    raise unittest.SkipTest("the decide step reads a successful decision with jq, which this bash lacks")
 -                (root / "tools").mkdir()
 -                # Execute the workflow's real pipeline with a controlled decision subprocess.
 -                (root / "tools/release_train.py").write_text(
@@ -5553,10 +5195,21 @@ diff --git a/tests/test_release_train.py b/tests/test_release_train.py
 -                    "    out.write('tag=launcher@0.2.0\\n')\n")
 -                output = root / "output"
 -                output.touch()
--                result = subprocess.run(["bash", "-e", "-c", script], cwd=root, capture_output=True,
--                                        text=True, env={**os.environ, "GITHUB_OUTPUT": str(output),
--                                        "GITHUB_STEP_SUMMARY": str(root / "summary"), "GITHUB_SHA": "head",
--                                        "HEAD_SHA": "head", "FORCE": ""})
+-                env = {**os.environ, "GITHUB_OUTPUT": str(output),
+-                       "GITHUB_STEP_SUMMARY": str(root / "summary"), "GITHUB_SHA": "head",
+-                       "HEAD_SHA": "head", "FORCE": ""}
+-                # python3 as a runner resolves it: on Windows the name can be the Store stub, so a
+-                # python3 script that runs this interpreter (and the harness bash folder) go first on
+-                # PATH. A copy of python.exe would not start where its folder is off PATH (its DLL stays
+-                # there) or the install is not registered.
+-                harness = root / "harness-bin"
+-                harness.mkdir()
+-                if os.name == "nt":
+-                    with open(harness / "python3", "w", newline="\n", encoding="utf-8") as shim:
+-                        shim.write(f'#!/bin/sh\nexec {shlex.quote(Path(sys.executable).as_posix())} "$@"\n')
+-                env["PATH"] = os.pathsep.join([str(harness), str(Path(BASH).parent), env["PATH"]])
+-                result = subprocess.run([BASH, "-e", "-c", script], cwd=root, capture_output=True,
+-                                        text=True, env=env)
 -                if status:
 -                    self.assertEqual(result.returncode, status, result.stderr)
 -                    self.assertEqual(output.read_text(), "")
@@ -5567,18 +5220,27 @@ diff --git a/tests/test_release_train.py b/tests/test_release_train.py
 -                                     "tag=launcher@0.2.0\nversion=0.2.0\nrelease=true\nhead=head\n")
 -
      def test_player_facing_paths(self):
-diff --git a/tests/test_runner_watch.py b/tests/test_runner_watch.py
-index 68da7c5..06ccb24 100644
+         exporters = {"mods/horizon/src/test/java/dev/horizonlab/parity/VanillaMobDataExporter.java"}
+         self.assertTrue(train.player_facing("crates/horizon-client/src/game.rs", "game"))
+         self.assertTrue(train.player_facing("Cargo.lock", "game"))
+         self.assertTrue(train.player_facing("xtask/src/main.rs", "game"))
+'''
+    r'''diff --git a/tests/test_runner_watch.py b/tests/test_runner_watch.py
+index c9fd4ff438b93cd7eaa7465b6b32dc5df6df8f50..17df8854ca8755a62b3009bb4e09047e0c98c7a0 100644
 --- a/tests/test_runner_watch.py
 +++ b/tests/test_runner_watch.py
-@@ -1,5 +1,6 @@
+@@ -1,7 +1,8 @@
  import datetime as dt
  import json
 +import os
  from pathlib import Path
  import sys
  import unittest
-@@ -12,6 +13,7 @@ NOW = dt.datetime(2026, 11, 10, 12, 0, tzinfo=dt.timezone.utc)
+ from unittest import mock
+~
+@@ -10,10 +11,11 @@ import runner_watch as rw  # noqa: E402
+~
+ NOW = dt.datetime(2026, 11, 10, 12, 0, tzinfo=dt.timezone.utc)
  LIGHT = ["self-hosted", "linux", "horizon-light"]
  GAME = ["self-hosted", "linux", "horizon-game"]
  MAC_NIGHTLY = ["self-hosted", "macOS", "horizon-nightly"]
@@ -5586,7 +5248,11 @@ index 68da7c5..06ccb24 100644
 ~
 ~
  def job(labels, hours_ago, status="queued", name="j"):
-@@ -37,19 +39,20 @@ class WaitingJobs(unittest.TestCase):
+     created = (NOW - dt.timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+     return {"name": name, "labels": labels, "status": status, "created_at": created, "html_url": f"https://x/{name}"}
+@@ -35,23 +37,24 @@ class WaitingJobs(unittest.TestCase):
+~
+~
  class Plan(unittest.TestCase):
      def test_opens_once_then_updates_then_closes(self):
          waiting = rw.waiting_jobs([job(LIGHT, 3), job(LIGHT, 5, name="claim"), job(MAC_NIGHTLY, 4)], NOW, 2)
@@ -5595,7 +5261,7 @@ index 68da7c5..06ccb24 100644
          self.assertEqual(action, "open")
          self.assertIn("| `horizon-light` | 2 | 5 h | [claim](https://x/claim) |", text)
          self.assertIn("SELF_HOSTED_CI", text)  # the fix for the light pool is named
-         self.assertIn("no Nightly is published", text)  # and what the Mac pool stops
+         self.assertIn("old Mac Nightly runner", text)  # and what the Mac pool stops
          self.assertNotIn("parity job waits", text)  # pools with nothing waiting are left out
 -        self.assertEqual(rw.plan(waiting, 42, NOW)[0], "update")
 -        self.assertEqual(rw.plan([], 42, NOW)[0], "close")
@@ -5612,7 +5278,11 @@ index 68da7c5..06ccb24 100644
 ~
 ~
  class AllJobs(unittest.TestCase):
-@@ -74,5 +77,43 @@ class AllJobs(unittest.TestCase):
+     def test_reads_every_page_of_runs_and_jobs(self):
+         calls = []
+@@ -72,7 +75,45 @@ class AllJobs(unittest.TestCase):
+         with mock.patch.object(rw, "gh", fake_gh):
+             self.assertEqual([job["id"] for job in rw.all_jobs("o/r", "2026-11-15")], [11, 12, 21, 31])
          self.assertTrue(all("--paginate" in call for call in calls))
 ~
 ~
@@ -5656,11 +5326,84 @@ index 68da7c5..06ccb24 100644
 +
  if __name__ == "__main__":
      unittest.main()
-diff --git a/tools/ci/runner_watch.py b/tools/ci/runner_watch.py
-index f37f687..52b55e0 100644
+'''
+    r'''diff --git a/tests/test_triage_command.py b/tests/test_triage_command.py
+index 932d11c8abb511d5546a6f1cd65b7d6e750cfc43..9bb7e128bb08dedb7a4d13c172042301b870a6ca 100644
+--- a/tests/test_triage_command.py
++++ b/tests/test_triage_command.py
+@@ -283,18 +283,11 @@ class ApiEncodingTests(unittest.TestCase):
+         self.assertTrue(delete[-1].endswith("/issues/5/labels/area%2Ffoo"), delete)
+         self.assertTrue(get[1].endswith("/labels/area%2Ffoo"), get)
+~
+~
+ class WorkflowTests(unittest.TestCase):
+-    def test_workflow_is_safe(self):
+-        text = (ROOT / ".github/workflows/triage-command.yml").read_text()
+-        run_lines = [l for l in text.splitlines() if l.strip().startswith("run:")]
+-        self.assertEqual(run_lines, ["        run: python3 tools/ci/triage_command.py command"])
+-        self.assertIn("persist-credentials: false", text)
+-        self.assertNotIn("pull_request_target", text)
+-        for perm in ("issues: write", "pull-requests: write", "contents: read"):
+-            self.assertIn(perm, text)
+-        self.assertNotIn("contents: write", text)
++    def test_inherited_automation_is_disabled(self):
++        self.assertFalse((ROOT / ".github/workflows/triage-command.yml").exists())
+~
+~
+ if __name__ == "__main__":
+     unittest.main()
+'''
+    r'''diff --git a/tools/addresses.json b/tools/addresses.json
+index cf6addc55b606d24a292f20faf648af46614fda9..1f047e6cfdcd103fb48259177107c43f8ad16249 100644
+--- a/tools/addresses.json
++++ b/tools/addresses.json
+@@ -19,11 +19,12 @@
+     "login.live.com": "Microsoft sign-in, as the vanilla launcher",
+     "login.microsoftonline.com": "Microsoft sign-in, as the vanilla launcher",
+     "user.auth.xboxlive.com": "Xbox Live sign-in, as the vanilla launcher",
+     "xsts.auth.xboxlive.com": "Xbox Live sign-in, as the vanilla launcher",
+     "auth.xboxlive.com": "Xbox Live sign-in, as the vanilla launcher",
+-    "www.microsoft.com": "Microsoft account links, as the vanilla launcher"
++    "www.microsoft.com": "Microsoft account links, as the vanilla launcher",
++    "www.minecraft.net": "Minecraft website links, as the vanilla launcher"
+   },
+   "not_addresses": {
+     "discord.com": "horizon-server/src/discord.rs: the hosts a webhook URL the owner gives may have",
+     "discordapp.com": "horizon-server/src/discord.rs: webhook URL hosts",
+     "ptb.discord.com": "horizon-server/src/discord.rs: webhook URL hosts",
+@@ -36,10 +37,12 @@
+     "horizon.mods.dev": "a translation key"
+   },
+   "allowed": [
+     "crates/horizon-client-render/src/pack_browser.rs api.modrinth.com",
+     "crates/horizon-client/src/mod_registry.rs playhorizon.dev",
++    "crates/horizon-client/src/moved_extras.rs horizon-rust.github.io",
++    "crates/horizon-client/src/no_resources.rs playhorizon.dev",
+     "crates/horizon-mod-registry/src/github.rs api.github.com",
+     "crates/horizon-mod-registry/src/github.rs github.com",
+     "crates/horizon-mod-registry/src/github.rs uploads.github.com",
+     "crates/horizon-mod-registry/src/lib.rs github.com",
+     "crates/horizon-port-pack/src/fetch.rs cdn.modrinth.com",
+@@ -78,10 +81,11 @@
+     "launcher/src/loaders.rs meta.quiltmc.org",
+     "launcher/src/loaders.rs repo1.maven.org",
+     "launcher/src/loaders/forge.rs files.minecraftforge.net",
+     "launcher/src/loaders/forge.rs maven.minecraftforge.net",
+     "launcher/src/loaders/forge.rs maven.neoforged.net",
++    "launcher/src/main.rs discord.gg",
+     "launcher/src/rust_toolchain.rs github.com",
+     "launcher/src/rust_toolchain.rs static.rust-lang.org",
+     "launcher/src/shop.rs playhorizon.dev",
+     "launcher/src/tailscale.rs api.tailscale.com",
+     "launcher/src/tailscale.rs login.tailscale.com",
+'''
+    r'''diff --git a/tools/ci/runner_watch.py b/tools/ci/runner_watch.py
+index a0d3cfe5e791470437841e3c5862fb6ad37c9475..8017b4a51c5f80fcb0646a6d900a4ba69dcbacd4 100644
 --- a/tools/ci/runner_watch.py
 +++ b/tools/ci/runner_watch.py
-@@ -17,13 +17,13 @@ runs on GitHub's own runners even when every self-hosted one is gone.
+@@ -15,17 +15,17 @@ runs on GitHub's own runners even when every self-hosted one is gone.
+ """
+~
  import argparse
  import datetime as dt
  import json
@@ -5675,7 +5418,11 @@ index f37f687..52b55e0 100644
 ~
  # What stops while no runner with this label takes jobs, and what the Team does meanwhile. A job asks for a set of
  # labels; the first of these it asks for names it.
-@@ -75,7 +75,7 @@ def pool(labels):
+ EFFECTS = [
+     ("horizon-light", "Small jobs (triage and claim commands, pull request labels, overlap notes, the Mojang "
+@@ -77,11 +77,11 @@ def pool(labels):
+     """The runner pool a job waits for: the first EFFECTS label it asks for, else its labels joined."""
+     return next((label for label, _, _ in EFFECTS if label in labels),
                  ", ".join(label for label in labels if label != "self-hosted"))
 ~
 ~
@@ -5684,7 +5431,11 @@ index f37f687..52b55e0 100644
      pools = {}
      for job in waiting:
          pools.setdefault(pool(job["labels"]), []).append(job)
-@@ -91,15 +91,16 @@ def body(waiting, now):
+     lines = [f"🤖 Agent: written by `tools/ci/runner_watch.py` (runner-watch workflow), updated every 30 minutes; "
+              f"last {now:%Y-%m-%d %H:%M} UTC.", "",
+@@ -93,19 +93,20 @@ def body(waiting, now):
+         lines.append(f"| `{name}` | {len(jobs)} | {oldest['waited_h']:.0f} h | [{oldest['name']}]({oldest['url']}) |")
+     lines += ["", "**What stops, and what to do:**", ""]
      for label, effect, action in EFFECTS:
          if label in pools:
              lines.append(f"- `{label}`: {effect} {action}")
@@ -5704,7 +5455,11 @@ index f37f687..52b55e0 100644
      if issue:
          return "close", "🤖 Agent: no job waits for a self-hosted runner any more: closing."
      return None, ""
-@@ -131,15 +132,20 @@ def open_issue(repo):
+~
+~
+@@ -133,19 +134,24 @@ def open_issue(repo):
+     return next((issue["number"] for issue in listed if issue["title"] == TITLE), None)
+~
 ~
  def main():
      parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -5727,98 +5482,10 @@ index f37f687..52b55e0 100644
      print(f"{len(waiting)} job(s) waiting over {args.hours:g} h for a self-hosted runner; issue: {issue}; "
            f"action: {action}")
      if args.dry_run or action is None:
+         print(text)
+         return 0
 '''
-SOURCE_EDITS += r'''diff --git a/tests/test_ci_runners.py b/tests/test_ci_runners.py
---- a/tests/test_ci_runners.py
-+++ b/tests/test_ci_runners.py
-@@ -226,5 +226,3 @@
--        # Pushes to main and hand starts; never a pull request's event, which would run another's code beside the
--        # secrets (pull_request_target reports main's ref).
--        self.assertEqual(set(self.workflow[True]), {"workflow_dispatch", "push"})
--        self.assertEqual(self.workflow[True]["push"], {"branches": ["main"]})
--        # The default branch's commit, resolved in the plan job, where no cache entry is restored.
-+        # Only hand starts in FreeHorizon; never an automatic event that could run another's code beside secrets.
-+        self.assertEqual(set(self.workflow[True]), {"workflow_dispatch"})
-+        # The default branch's commit, resolved in the plan job, where no cache entry is restored.
-diff --git a/tests/test_claim_command.py b/tests/test_claim_command.py
---- a/tests/test_claim_command.py
-+++ b/tests/test_claim_command.py
-@@ -255,14 +255,3 @@
--    def test_workflow_is_safe(self):
--        text = (ROOT / ".github/workflows/claim-command.yml").read_text()
--        run_lines = [l.strip() for l in text.splitlines() if l.strip().startswith("run:")]
--        self.assertEqual(run_lines, ["run: python3 tools/ci/claim_command.py command",
--                                     "run: python3 tools/ci/claim_command.py release"])
--        self.assertEqual(text.count("persist-credentials: false"), 2)
--        self.assertEqual(text.count("ref: main"), 2)
--        self.assertNotIn("pull_request_target", text)
--        self.assertNotIn("contents: write", text)
--        self.assertNotIn("pull-requests: write", text)
--        for line in text.splitlines():
--            if "github.event.comment" in line and "run:" in line:
--                self.fail(f"comment data in a shell line: {line}")
--
-+    def test_inherited_automation_is_disabled(self):
-+        self.assertFalse((ROOT / ".github/workflows/claim-command.yml").exists())
-+
-diff --git a/tests/test_overlap_note.py b/tests/test_overlap_note.py
---- a/tests/test_overlap_note.py
-+++ b/tests/test_overlap_note.py
-@@ -219,10 +219,3 @@
--    def test_workflow_is_safe(self):
--        text = (ROOT / ".github/workflows/overlap-note.yml").read_text()
--        run_lines = [l.strip() for l in text.splitlines() if l.strip().startswith("run:")]
--        self.assertEqual(run_lines, ["run: python3 tools/ci/overlap_note.py event"])
--        for needed in ("pull_request_target", "ref: main", "persist-credentials: false", "filter: blob:none",
--                       "sparse-checkout: |\n            tools/ci/overlap_note.py\n          sparse-checkout-cone-mode"):
--            self.assertIn(needed, text)
--        for bad in ("contents: write", "issues: write", "head.sha", "head.ref", "github.event.pull_request.body"):
--            self.assertNotIn(bad, text)
--
-+    def test_inherited_automation_is_disabled(self):
-+        self.assertFalse((ROOT / ".github/workflows/overlap-note.yml").exists())
-+
-diff --git a/tests/test_pr_labels.py b/tests/test_pr_labels.py
---- a/tests/test_pr_labels.py
-+++ b/tests/test_pr_labels.py
-@@ -240,16 +240,3 @@
--    def test_workflow_is_safe(self):
--        text = (ROOT / ".github/workflows/pr-labels.yml").read_text()
--        run_lines = [l.strip() for l in text.splitlines() if l.strip().startswith("run:")]
--        self.assertEqual(run_lines, ["run: python3 tools/ci/pr_labels.py event"])
--        self.assertIn("pull_request_target", text)
--        self.assertIn("ref: main", text)
--        self.assertIn("persist-credentials: false", text)
--        # Two pushes in a row run one after the other (one size label); edits run alone.
--        self.assertIn("group: pr-labels-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && "
--                      "github.run_id || 'files' }}"
--                      "\n      cancel-in-progress: false", text)
--        for bad in ("contents: write", "issues: write", "head.sha", "head.ref", "github.event.pull_request.body"):
--            self.assertNotIn(bad, text)
--        # The checkout fetches the script alone.
--        self.assertIn("sparse-checkout: |\n            tools/ci/pr_labels.py\n          sparse-checkout-cone-mode", text)
--
-+    def test_inherited_automation_is_disabled(self):
-+        self.assertFalse((ROOT / ".github/workflows/pr-labels.yml").exists())
-+
-diff --git a/tests/test_triage_command.py b/tests/test_triage_command.py
---- a/tests/test_triage_command.py
-+++ b/tests/test_triage_command.py
-@@ -279,10 +279,3 @@
--    def test_workflow_is_safe(self):
--        text = (ROOT / ".github/workflows/triage-command.yml").read_text()
--        run_lines = [l for l in text.splitlines() if l.strip().startswith("run:")]
--        self.assertEqual(run_lines, ["        run: python3 tools/ci/triage_command.py command"])
--        self.assertIn("persist-credentials: false", text)
--        self.assertNotIn("pull_request_target", text)
--        for perm in ("issues: write", "pull-requests: write", "contents: read"):
--            self.assertIn(perm, text)
--        self.assertNotIn("contents: write", text)
--
-+    def test_inherited_automation_is_disabled(self):
-+        self.assertFalse((ROOT / ".github/workflows/triage-command.yml").exists())
-+
-'''
+)
 SOURCE_EDITS = re.sub(r"(?m)^~$", " ", SOURCE_EDITS)
 if __name__ == "__main__":
     raise SystemExit(main())

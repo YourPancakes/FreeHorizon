@@ -135,7 +135,7 @@ jobs:
         run: |
           cargo build --release --locked \
             -p horizon-official --bin horizon-official \
-            -p horizon-client-lib --bin horizon-ctl \
+            -p horizon-ctl --bin horizon-ctl \
             -p horizon-prepare --bin horizon-prepare \
             -p horizon-server --bin horizon-server
       - name: Check Windows game and tool architectures

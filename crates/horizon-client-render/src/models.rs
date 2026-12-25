@@ -208,6 +208,7 @@ pub(crate) fn prepare_with_models(
         catalog.bake_standalone(root.source(), sprites, models, &standalone.names)?;
         catalog.bake_standalone_forms(root.source(), sprites, models, &standalone.forms);
     }
+    catalog::baking_result::modify(&mut catalog, registry, sprites);
     let mut placements = Vec::new();
     let mut states = Vec::new();
     for (index, (name, properties)) in GALLERY.iter().enumerate() {
@@ -250,18 +251,33 @@ pub fn instance(face: &catalog::BakedFace, position: BlockPos) -> ModelInstance 
     }
 }
 
+/// The occlusion shapes `occlusion.nbt` holds, which both the face
+/// visibility and the light tables resolve: read once and share it between
+/// them instead of decoding the table twice.
+pub fn load_occlusion<'r>(
+    root: &Path,
+    registry: &'r BlockRegistry,
+) -> Result<horizon_world::collision::CachedCollisionRegistry<'r>> {
+    use horizon_world::{collision::CachedCollisionRegistry, registry::BlockTableFile};
+    let file = BlockTableFile::open(&root.join("occlusion.nbt"), registry)?;
+    CachedCollisionRegistry::from_table(file.table("occlusion")?).map_err(Into::into)
+}
+
 pub fn load_visibility(
     root: &Path,
     registry: &BlockRegistry,
 ) -> Result<horizon_world::block_render::FaceVisibility> {
-    use horizon_world::{
-        block_render::{FaceVisibility, RenderDefinition, SkipRendering},
-        collision::CachedCollisionRegistry,
-        registry::BlockTableFile,
-    };
+    let occlusion = load_occlusion(root, registry)?;
+    load_visibility_with_occlusion(root, &occlusion)
+}
+
+/// [`load_visibility`] with `occlusion` already read ([`load_occlusion`]).
+pub fn load_visibility_with_occlusion(
+    root: &Path,
+    occlusion: &horizon_world::collision::CachedCollisionRegistry<'_>,
+) -> Result<horizon_world::block_render::FaceVisibility> {
+    use horizon_world::block_render::{FaceVisibility, RenderDefinition, SkipRendering};
     use std::collections::BTreeMap;
-    let file = BlockTableFile::open(&root.join("occlusion.nbt"), registry)?;
-    let occlusion = CachedCollisionRegistry::from_table(file.table("occlusion")?)?;
     let raw: BTreeMap<String, Value> =
         horizon_world::json_file::read(&root.join("render-definitions.json"))?;
     let definitions = raw
@@ -286,8 +302,12 @@ pub fn load_visibility(
             ))
         })
         .collect::<std::result::Result<_, &str>>()?;
-    Ok(FaceVisibility::new(&occlusion, &definitions)?)
+    Ok(FaceVisibility::new(occlusion, &definitions)?)
 }
+
+#[cfg(test)]
+#[path = "models/baking_result_tests.rs"]
+mod baking_result_tests;
 
 #[cfg(test)]
 mod tests {

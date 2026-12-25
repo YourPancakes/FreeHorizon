@@ -158,8 +158,8 @@ Retain keys to avoid formatting identifiers on hot paths.
 Use `level.recipe_for(host, &recipe_type, &inputs)` to find a matching recipe.
 Use `RecipeInput::Crafting { width, height, slots }` for `minecraft:crafting`
 (row-major slots, dimensions 1 through 3), `Single(stack)` for smelting, blasting,
-smoking, campfire cooking and stonecutting, or `Smithing { template, base, addition }`
-for `minecraft:smithing`. Recipe **types** are not serializers: shaped and shapeless
+smoking, campfire cooking and stonecutting, `Smithing { template, base, addition }`
+for `minecraft:smithing`, or `Brewing { input, reagent }` for `minecraft:brewing`. Recipe **types** are not serializers: shaped and shapeless
 files both belong to `minecraft:crafting`, and transform/trim both belong to smithing.
 
 The server uses the same engine matchers and assembled outputs as its menus,
@@ -210,6 +210,10 @@ rule and its current value by namespaced id. Both native and wasm mods can use
 these reads. Saved values and a new world's create-screen choices are installed
 before the first server hook, without firing `game_rule_changed` for loading.
 Level reads use the same store once the requested level exists.
+`ServerHost::game_rule_default(id)` returns the rule's default (what Bukkit calls
+`GameRule#getDefault`) as `Option<GameRuleValue>`, `None` for an unknown id. It ignores
+the current value, so a mod can tell whether a rule was changed. It is not per level:
+there is one server-wide rule store.
 
 `mod_api::GameRuleValue` owns the `Bool(bool)` and `Int(i32)` cases, in that order.
 `level.game_rule(host, id)` returns `Result<Option<GameRuleValue>, LevelReadError>`:
@@ -298,9 +302,19 @@ resolve to vanilla or custom named sprite providers without parsing identifiers 
 ## Placement and loot snapshots
 
 `mod_api::PlacementContext` owns the placement inputs, including world-space click
-coordinates and the placer view/flags. Its `item` is `Option<ItemKey>`: `None` is a
+coordinates and its `source: PlacementSource` (`PlacementSource::Player { yaw, pitch, sneaking }`
+for a player placement, or `PlacementSource::Directional { direction }` for a non-player
+directional placement such as a dispenser). Its `item` is `Option<ItemKey>`: `None` is a
 real empty hand, including falling-block placement contexts, not an invented air
-item. Nonempty items resolve through the load-owned item table. The game applies the returned block state.
+item. Nonempty items resolve through the load-owned item table.
+
+`ItemPart::placement_context` can return a source on the server before replacement is
+resolved. At this point `pos` is `hit_pos` and `replace_clicked` is provisional.
+Return `None` to keep the original source or let another part answer. For example,
+`Some(PlacementSource::Directional { direction: Direction::East })` uses east-facing
+placement rules and fails on a solid target rather than shifting to its neighbour.
+`BlockPart::state_for_placement` sees the selected source and resolved destination.
+The game applies the returned block state.
 
 The `snapshots` module owns placement inputs and loot-roll facts. Placement and tool
 items are resolved `ItemKey`s. Loot context entities, damage sources, tools, biome,

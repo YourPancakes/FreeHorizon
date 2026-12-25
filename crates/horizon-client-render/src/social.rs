@@ -41,10 +41,25 @@ use std::{
 };
 
 /// `PlayerSocialManager`'s flags.
-#[derive(Default)]
 struct Manager {
     friend_list_enabled: bool,
     allow_friend_requests: bool,
+    /// `UserFlag.CHAT_FRIENDS_ONLY` (`Minecraft.allowChatOnlyWithFriend`).
+    chat_friends_only: bool,
+    /// `UserFlag.CHAT_ALLOWED`.
+    chat_allowed: bool,
+}
+impl Default for Manager {
+    fn default() -> Self {
+        Self {
+            friend_list_enabled: false,
+            allow_friend_requests: false,
+            chat_friends_only: false,
+            // `UserApiService.OFFLINE_PROPERTIES`: chat allowed until the
+            // account's properties say otherwise.
+            chat_allowed: true,
+        }
+    }
 }
 
 struct Inner {
@@ -126,6 +141,33 @@ pub fn set_allow_friend_requests(allow: bool) {
 /// `PlayerSocialManager.getFriends`.
 pub fn friends() -> Vec<Friend> {
     lock().handler.latest.friends.clone()
+}
+
+/// `PlayerSocialManager.isFriend`.
+pub fn is_friend(id: u128) -> bool {
+    friends().iter().any(|f| f.id == id)
+}
+
+/// `UserFlag.CHAT_FRIENDS_ONLY`, set from the account status the way
+/// `Minecraft.allowChatOnlyWithFriend` reads the user properties.
+pub fn set_chat_friends_only(only: bool) {
+    lock().manager.chat_friends_only = only;
+}
+
+/// `Minecraft.allowChatOnlyWithFriend`.
+pub fn chat_friends_only() -> bool {
+    lock().manager.chat_friends_only
+}
+
+/// `UserFlag.CHAT_ALLOWED`, set from the account status the way
+/// `Minecraft.computeChatAbilities` reads the user properties.
+pub fn set_chat_allowed(allowed: bool) {
+    lock().manager.chat_allowed = allowed;
+}
+
+/// Whether the profile allows chat (`UserFlag.CHAT_ALLOWED`).
+pub fn chat_allowed() -> bool {
+    lock().manager.chat_allowed
 }
 
 /// `PlayerSocialManager.getIncomingRequests`.

@@ -5,22 +5,11 @@ impl Menu {
         if !env.recipes.has_mod_crafting() {
             return true;
         }
-        env.recipes
-            .find_with(
-                env.loop_context,
-                &self.state.containers[GRID],
-                self.state.grid_size,
-                &|id| {
-                    env.maps
-                        .and_then(|maps| maps.state(id))
-                        .map(|(_, scale)| scale)
-                },
-            )
-            .is_some_and(|(_, result)| {
-                self.slot(slot).is_some_and(|shown| {
-                    shown.count == result.count && shown.same_item_same_components(&result)
-                })
+        self.result_recipe(env).is_some_and(|(_, result)| {
+            self.slot(slot).is_some_and(|shown| {
+                shown.count == result.count && shown.same_item_same_components(&result)
             })
+        })
     }
 
     /// `ResultSlot.onTake` and the other `Slot.onTake` overrides.
@@ -52,11 +41,15 @@ impl Menu {
             // StonecutterMenu's result onTake: onCraftedBy, awardUsedRecipes,
             // one input used up, the result again for the selected recipe.
             self.crafted_by(taken, taken.count as i32);
-            if let Some(r) = self.state.stone.used {
-                self.state.crafted.push((
-                    env.station_recipes.stonecutting[r].id.clone(),
-                    vec![self.state.containers[MAIN][0].clone()],
-                ));
+            if let Some(r) = self
+                .state
+                .stone
+                .used
+                .and_then(|i| self.state.stone.recipes.get(i))
+            {
+                self.state
+                    .crafted
+                    .push((r.id.clone(), vec![self.state.containers[MAIN][0].clone()]));
             }
             if self.remove(env, 0, 1).is_some() {
                 self.stone_setup_result(env, self.state.data[0]);
@@ -92,6 +85,7 @@ impl Menu {
                     left: self.state.containers[MAIN][0].clone(),
                     right: self.state.containers[MAIN][1].clone(),
                     output: taken.clone(),
+                    xp_cost: self.state.data[0],
                 });
                 return;
             }
@@ -103,23 +97,23 @@ impl Menu {
             // then awardUsedRecipes, then one of each input.
             if self.state.kind == Kind::Smithing {
                 self.crafted_by(taken, taken.count as i32);
-                let inputs = [0, 1, 2].map(|i| self.state.containers[MAIN][i].clone());
-                if self.state.item_smithed_hook
-                    && env.loop_context.side() == LoopSide::Server
-                    && taken.count > 0
-                {
-                    self.state
-                        .item_smithed
-                        .push((inputs.clone(), taken.clone()));
-                }
-                if let Some((id, _)) = env.station_recipes.smithing_recipe(
-                    env.loop_context,
-                    env.enchantments,
-                    inputs[0].as_ref(),
-                    inputs[1].as_ref(),
-                    inputs[2].as_ref(),
-                ) {
-                    self.state.crafted.push((id.to_owned(), inputs.to_vec()));
+                // The client received a result stack, not a recipe to award.
+                if env.loop_context.side() == LoopSide::Server {
+                    let inputs = [0, 1, 2].map(|i| self.state.containers[MAIN][i].clone());
+                    if self.state.item_smithed_hook && taken.count > 0 {
+                        self.state
+                            .item_smithed
+                            .push((inputs.clone(), taken.clone()));
+                    }
+                    if let Some((id, _)) = env.station_recipes.smithing_recipe(
+                        env.loop_context,
+                        env.enchantments,
+                        inputs[0].as_ref(),
+                        inputs[1].as_ref(),
+                        inputs[2].as_ref(),
+                    ) {
+                        self.state.crafted.push((id.to_owned(), inputs.into()));
+                    }
                 }
             }
             for i in 0..3 {
@@ -167,23 +161,24 @@ impl Menu {
         }
         let n = self.state.grid_size;
         let grid = self.state.containers[GRID].clone();
+        let crafter = crate::crafting::Crafter::player(env.player);
         let map_scale = |id| {
             env.maps
                 .and_then(|maps| maps.state(id))
                 .map(|(_, scale)| scale)
         };
-        if let Some((id, _)) = env
-            .recipes
-            .find_with(env.loop_context, &grid, n, &map_scale)
-        {
+        // RecipeCraftingHolder.awardUsedRecipes: the recipe that made the
+        // result (`recipeUsed`, the placed one after a recipe-book placement).
+        if let Some((id, _)) = self.result_recipe(env) {
             let id = crate::crafting::qualified(id);
             let made = (id.clone(), taken.clone(), grid.clone());
             self.state.crafted.push((id, grid.clone()));
             self.state.item_crafted.push(made);
         }
+        // ResultSlot.getRemainingItems asks again with no hint: the first match.
         let remaining = match env
             .recipes
-            .find_with(env.loop_context, &grid, n, &map_scale)
+            .find_for(env.loop_context, crafter, &grid, n, &map_scale)
         {
             Some((id, _))
                 if env.loop_context.side()
@@ -193,7 +188,8 @@ impl Menu {
                         Some(crate::crafting::Recipe::Mod(_))
                     ) =>
             {
-                env.recipes.remainders(id, &grid, n, &|s| env.remainder(s))
+                env.recipes
+                    .remainders(env.loop_context, id, &grid, n, &|s| env.remainder(s))
             }
             Some(_) => grid
                 .iter()

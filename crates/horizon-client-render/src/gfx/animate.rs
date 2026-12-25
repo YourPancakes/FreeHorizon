@@ -61,6 +61,7 @@ enum Writer {
     Cpu {
         frames: Vec<Vec<u8>>,
         textures: Vec<wgpu::Texture>,
+        scratch: Vec<u8>,
     },
 }
 
@@ -74,6 +75,9 @@ pub(crate) struct SpriteAnimator {
     changed: Vec<u32>,
     /// Whether each sprite layer has an animation.
     is_animated: Vec<bool>,
+    /// Layers whose uploaded animation chains hold a texel with alpha > 252
+    /// (every mip level included: strategies can raise alpha).
+    opaque_alpha_layers: Vec<u32>,
     /// Whether any animated sprite uses a Polytone mode driven by inputs other than `tick`.
     has_modes: bool,
     /// What the sprites' Polytone animation `mode`s read.
@@ -182,6 +186,7 @@ impl SpriteAnimator {
         let mut keys: Vec<(u32, usize)> = Vec::new();
         let mut counts: Vec<usize> = Vec::new();
         let mut sprites = Vec::with_capacity(animations.len());
+        let mut opaque_alpha_layers: Vec<u32> = Vec::new();
         for animation in animations {
             // Charged before anything is built: the frames at the chains' edge, and their mips.
             let edge = chain_edge(settings, animation.layer, size);
@@ -227,6 +232,12 @@ impl SpriteAnimator {
                 keys.len() - 1
             });
             counts[group] += 1;
+            if chains
+                .iter()
+                .any(|chain| chain.as_chunks::<4>().0.iter().any(|p| p[3] > 252))
+            {
+                opaque_alpha_layers.push(animation.layer);
+            }
             sprites.push(Sprite {
                 animation: animation.clone(),
                 shown: None,
@@ -260,10 +271,12 @@ impl SpriteAnimator {
                 writer: Writer::Cpu {
                     frames,
                     textures: textures.to_vec(),
+                    scratch: Vec::new(),
                 },
                 size,
                 changed: Vec::new(),
                 is_animated,
+                opaque_alpha_layers,
                 has_modes,
                 modes: AnimationModes::new(animations),
             };
@@ -346,6 +359,7 @@ impl SpriteAnimator {
             size,
             changed: Vec::new(),
             is_animated,
+            opaque_alpha_layers,
             has_modes,
             modes: AnimationModes::new(animations),
         }
@@ -357,6 +371,12 @@ impl SpriteAnimator {
             .get(layer as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// Whether the layer's uploaded animation chains (all mip levels) hold
+    /// a texel with alpha > 252.
+    pub(crate) fn layer_has_opaque_alpha(&self, layer: u32) -> bool {
+        self.opaque_alpha_layers.contains(&layer)
     }
 
     /// Whether any animated sprite uses a Polytone mode driven by inputs other than `tick`.
@@ -441,9 +461,13 @@ impl SpriteAnimator {
         if self.collect(tick, inputs, active) == 0 {
             return;
         }
-        let (jobs, pipeline) = match &self.writer {
+        let (jobs, pipeline) = match &mut self.writer {
             Writer::Gpu { jobs, pipeline } => (jobs, pipeline),
-            Writer::Cpu { frames, textures } => {
+            Writer::Cpu {
+                frames,
+                textures,
+                scratch,
+            } => {
                 for group in &mut self.groups {
                     let (frames, texture) = (&frames[group.buffer], &textures[group.array]);
                     for job in group.jobs.as_chunks::<JOB_BYTES>().0 {
@@ -451,6 +475,7 @@ impl SpriteAnimator {
                         let job: [u32; 5] = std::array::from_fn(|i| u32::from_le_bytes(words[i]));
                         for level in 0..texture.mip_level_count() {
                             let width = self.size >> level;
+                            mix_level(frames, job, width, scratch);
                             uploads.texture(
                                 encoder,
                                 wgpu::TexelCopyTextureInfo {
@@ -465,7 +490,7 @@ impl SpriteAnimator {
                                 },
                                 width,
                                 width,
-                                &mix_level(frames, job, width),
+                                scratch,
                             );
                         }
                     }
@@ -573,9 +598,16 @@ fn pipeline(device: &wgpu::Device) -> Option<(wgpu::ComputePipeline, wgpu::BindG
 }
 
 /// `animate.wgsl` on the CPU: one `width` wide level of a job
-/// (`[layer, current, next, millis, edge]`) from `frames`' chains.
-fn mix_level(frames: &[u8], [_, current, next, millis, edge]: [u32; 5], width: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity((width * width * 4) as usize);
+/// (`[layer, current, next, millis, edge]`) from `frames`' chains, written into `out`.
+fn mix_level(
+    frames: &[u8],
+    [_, current, next, millis, edge]: [u32; 5],
+    width: u32,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve((width * width * 4) as usize);
+    let inv = 1000 - millis;
     for y in 0..width {
         for x in 0..width {
             let texel = if width >= edge {
@@ -591,12 +623,13 @@ fn mix_level(frames: &[u8], [_, current, next, millis, edge]: [u32; 5], width: u
                 continue;
             }
             let b = &frames[at(next)..at(next) + 4];
-            out.extend(a.iter().zip(b).map(|(&a, &b)| {
-                ((u32::from(a) * (1000 - millis) + u32::from(b) * millis + 500) / 1000) as u8
-            }));
+            out.extend(
+                a.iter().zip(b).map(|(&a, &b)| {
+                    ((u32::from(a) * inv + u32::from(b) * millis + 500) / 1000) as u8
+                }),
+            );
         }
     }
-    out
 }
 
 /// The first level's edge of a layer's chains: its native side when that is a power of two
@@ -919,9 +952,7 @@ mod tests {
     }
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+        crate::gfx::test_gpu::optional_device().map(|(_, device, queue)| (device, queue))
     }
 
     /// Every layer's full mip chain, layer major.
@@ -1036,6 +1067,7 @@ mod tests {
                         | wgpu::TextureUsages::COPY_SRC
                         | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
             })
             .collect();

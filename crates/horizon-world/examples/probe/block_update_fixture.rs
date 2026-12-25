@@ -3,7 +3,7 @@
 //! `test_redstone_parity.py`): replays `VanillaBlockUpdateOracle` cases against
 //! `Behaviours` over a map-backed level and prints the same result text.
 use horizon_core::{
-    geometry::{Aabb, Direction},
+    geometry::{Aabb, Direction, Vec3},
     position::{BlockPos, ChunkPos},
     random::{LegacyRandom, RandomSource},
 };
@@ -38,9 +38,12 @@ struct Cells {
     thundering: bool,
     events: Vec<LevelEvent>,
     command_blocks: HashMap<BlockPos, bool>,
+    opening_shulker: Option<(BlockPos, f32)>,
     lecterns_with_books: std::rc::Rc<std::collections::HashSet<BlockStateId>>,
     /// `preRemoveSideEffects` of each state's block entity.
     removals: std::rc::Rc<Vec<PreRemove>>,
+    /// Entity boxes a case opts into with `entity_box`, for `count_entities`.
+    entity_boxes: Vec<Aabb>,
 }
 impl horizon_world::level::BlockEntityNeighbors for Cells {}
 impl LevelAccess for Cells {
@@ -87,6 +90,16 @@ impl LevelAccess for Cells {
             false,
         ))
     }
+    fn shulker_is_closed(&self, pos: BlockPos) -> Option<bool> {
+        self.opening_shulker
+            .filter(|&(at, _)| at == pos)
+            .map(|_| false)
+    }
+    fn shulker_lid_progress(&self, pos: BlockPos) -> Option<f32> {
+        self.opening_shulker
+            .filter(|&(at, _)| at == pos)
+            .map(|(_, progress)| progress)
+    }
     fn random(&mut self) -> &mut LegacyRandom {
         &mut self.random
     }
@@ -114,8 +127,11 @@ impl LevelAccess for Cells {
     fn game_rules(&self) -> GameRules {
         GameRules::default()
     }
-    fn count_entities(&self, _area: Aabb, _query: EntityQuery) -> usize {
-        0
+    fn count_entities(&self, area: Aabb, _query: EntityQuery) -> usize {
+        self.entity_boxes
+            .iter()
+            .filter(|b| area.intersects(**b))
+            .count()
     }
     fn emit(&mut self, event: LevelEvent) {
         self.events.push(event);
@@ -151,6 +167,7 @@ impl LevelAccess for Cells {
                     pos,
                     event: "minecraft:jukebox_stop_play",
                     state: Some(old),
+                    sourceless: true,
                 });
                 self.events.push(LevelEvent::LevelEvent {
                     id: 1011,
@@ -284,8 +301,10 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(false),
             events: Vec::new(),
             command_blocks: HashMap::new(),
+            opening_shulker: None,
             lecterns_with_books: lecterns_with_books.clone(),
             removals: removals.clone(),
+            entity_boxes: Vec::new(),
         };
         let mut ticks = Ticks::new(0);
         for x in -3..=3 {
@@ -295,7 +314,21 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut result = format!("case {index}\n");
         let origin = pos_of(&case["pos"]);
+        if let Some(box_) = case.get("entity_box") {
+            let v = |i: usize| box_[i].as_f64().unwrap();
+            level.entity_boxes.push(Aabb::new(
+                Vec3::new(v(0), v(1), v(2)),
+                Vec3::new(v(3), v(4), v(5)),
+            ));
+        }
         match case["mode"].as_str().unwrap() {
+            "shulker_conductor" => {
+                let progress = case["lid_progress"].as_f64().unwrap() as f32;
+                level.opening_shulker = Some((origin, progress));
+                let signals = behaviours.signals(&level, &ticks);
+                let conducts = signals.is_redstone_conductor(level.block_state(origin), origin);
+                writeln!(result, "conductor {conducts}").unwrap();
+            }
             "piston_event" => {
                 behaviours.client_block_event(
                     &mut level,
@@ -493,6 +526,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
                 LevelEvent::Player { .. } => {
                     let _ = writeln!(result, "X player");
                 }
+                // `Level.sendParticles`: the fixture draws no particles.
+                LevelEvent::TrailParticle { .. } => {}
             }
         }
         for e in &ticks.block_events {

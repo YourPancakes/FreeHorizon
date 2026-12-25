@@ -1,6 +1,8 @@
 //! Bind prepared registry states to model choices; bake each transformed model
 //! once and share its geometry across positions. Resource failure recovery and
 //! resource-pack reloads remain separate work.
+pub(super) mod baking_result;
+
 use crate::{Result, sprites::Sprites};
 use horizon_assets::{
     bake::{BlockModelTransform, ModelQuad, RenderType, bake_block_model},
@@ -26,21 +28,24 @@ use std::{
     sync::OnceLock,
 };
 
-/// `prepareQuadShape`: the quad's bounds, whether it is partial (smaller than
-/// the block face) and whether it is cubic (flush with the block boundary, or
-/// flat on a full collision shape). A function of the quad's positions and the
-/// block's `isCollisionShapeFullBlock` only, so it is baked per face, once for
-/// each.
+/// The geometry-only part of `prepareQuadShape`, shared by every block state
+/// that uses this face, regardless of its collision shape.
 #[derive(Clone, Copy)]
 pub struct QuadShape {
     /// The quad's bounds by face index (`mesher::lighting`'s `SizeInfo`
     /// order: down, up, north, south, west, east), and `1.0 - the bound`.
     pub bounds: [f32; 12],
     pub partial: bool,
-    pub cubic: bool,
+    /// Only this decision depends on `isCollisionShapeFullBlock`.
+    cubic: [bool; 2],
 }
 impl QuadShape {
-    pub fn new(positions: &[[f32; 3]; 4], face: Direction, full: bool) -> Self {
+    /// An inset plane also samples the neighbour on a full collision shape.
+    pub fn cubic(&self, full: bool) -> bool {
+        self.cubic[usize::from(full)]
+    }
+
+    pub fn new(positions: &[[f32; 3]; 4], face: Direction) -> Self {
         // `SizeInfo` indices into the face shape.
         const DOWN: usize = 0;
         const UP: usize = 1;
@@ -48,7 +53,7 @@ impl QuadShape {
         const SOUTH: usize = 3;
         const WEST: usize = 4;
         const EAST: usize = 5;
-        let (mut min, mut max) = ([32f32; 3], [-32f32; 3]);
+        let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         for p in positions {
             for i in 0..3 {
                 min[i] = min[i].min(p[i]);
@@ -70,18 +75,19 @@ impl QuadShape {
         let (lo, hi) = (1.0e-4f32, 0.9999f32);
         let partial =
             |a: usize, b: usize| min[a] >= lo || min[b] >= lo || max[a] <= hi || max[b] <= hi;
-        let (partial, cubic) = match face {
-            Direction::Down => (partial(0, 2), min[1] == max[1] && (min[1] < lo || full)),
-            Direction::Up => (partial(0, 2), min[1] == max[1] && (max[1] > hi || full)),
-            Direction::North => (partial(0, 1), min[2] == max[2] && (min[2] < lo || full)),
-            Direction::South => (partial(0, 1), min[2] == max[2] && (max[2] > hi || full)),
-            Direction::West => (partial(1, 2), min[0] == max[0] && (min[0] < lo || full)),
-            Direction::East => (partial(1, 2), min[0] == max[0] && (max[0] > hi || full)),
+        let (partial, axis, at_boundary) = match face {
+            Direction::Down => (partial(0, 2), 1, min[1] < lo),
+            Direction::Up => (partial(0, 2), 1, max[1] > hi),
+            Direction::North => (partial(0, 1), 2, min[2] < lo),
+            Direction::South => (partial(0, 1), 2, max[2] > hi),
+            Direction::West => (partial(1, 2), 0, min[0] < lo),
+            Direction::East => (partial(1, 2), 0, max[0] > hi),
         };
+        let flat = min[axis] == max[axis];
         QuadShape {
             bounds,
             partial,
-            cubic,
+            cubic: [flat && at_boundary, flat],
         }
     }
 }
@@ -96,9 +102,7 @@ pub struct BakedFace {
     /// The Fusion connecting texture rule its sprite joins by ([`crate::fusion`]), plus one:
     /// two bytes, within the padding every face already has.
     pub fusion: Option<std::num::NonZeroU16>,
-    /// `prepareQuadShape` of the quad, indexed by the block's `full` flag: the
-    /// mesher would otherwise recompute it for every face of every block.
-    pub shapes: [QuadShape; 2],
+    pub shape: QuadShape,
     /// The quad's own UVs in `TerrainVertex` fixed point, which the mesh
     /// otherwise recomputes for every face of every block.
     pub uv_fixed: [[u16; 2]; 4],
@@ -111,7 +115,7 @@ impl BakedFace {
         translucent: bool,
         fusion: Option<std::num::NonZeroU16>,
     ) -> Self {
-        let shapes = [false, true].map(|full| QuadShape::new(&quad.positions, quad.facing, full));
+        let shape = QuadShape::new(&quad.positions, quad.facing);
         let uv_fixed = crate::mesher::baked_uv(quad.uv);
         Self {
             quad,
@@ -119,7 +123,7 @@ impl BakedFace {
             opaque,
             translucent,
             fusion,
-            shapes,
+            shape,
             uv_fixed,
         }
     }
@@ -230,16 +234,7 @@ fn bake_resolved(
         .into_iter()
         .map(|quad| {
             let layer = sprites.insert(&quad.material.sprite)?;
-            // A model's `render_type` replaces the pass its sprite would pick.
-            let (translucent, opaque) = match quad.render_type {
-                Some(RenderType::Translucent | RenderType::Tripwire) => (true, false),
-                Some(RenderType::Solid) => (false, true),
-                Some(RenderType::Cutout | RenderType::CutoutMipped) => (false, false),
-                None | Some(RenderType::Unsupported) => (
-                    quad.material.force_translucent || sprites.translucent[layer as usize],
-                    sprites.region_opaque(layer, &quad.uv),
-                ),
-            };
+            let (translucent, opaque) = face_transparency(sprites, &quad, layer);
             Ok(BakedFace::new(quad, layer, opaque, translucent, None))
         })
         .collect::<Result<_>>()?;
@@ -250,6 +245,19 @@ fn bake_resolved(
         faces,
         cube,
     })
+}
+
+fn face_transparency(sprites: &Sprites, quad: &ModelQuad, layer: u32) -> (bool, bool) {
+    // A model's `render_type` replaces the pass its sprite would pick.
+    match quad.render_type {
+        Some(RenderType::Translucent | RenderType::Tripwire) => (true, false),
+        Some(RenderType::Solid) => (false, true),
+        Some(RenderType::Cutout | RenderType::CutoutMipped) => (false, false),
+        None | Some(RenderType::Unsupported) => (
+            quad.material.force_translucent || sprites.translucent[layer as usize],
+            sprites.region_opaque(layer, &quad.uv),
+        ),
+    }
 }
 
 /// `FaceBakery.bakeQuad`: use the same centered geometry and inverse face UV
@@ -505,32 +513,40 @@ impl StateModels {
                 choices.push(CompiledChoices::new(&definition)?);
             }
         }
-        let names: Vec<String> = variants.iter().map(|(name, _, _)| name.clone()).collect();
+        let mut names: Vec<String> = variants.iter().map(|(name, _, _)| name.clone()).collect();
+        names.dedup();
         let library = match models.block_library(root, names.clone()) {
             Ok(library) => library,
             Err(e) => {
                 log::warn!("Horizon: block models incomplete ({e}); using the missing model");
-                models.block_library_or_missing(root, names)?
+                models.block_library_or_missing(root, names.clone())?
             }
         };
-        let resolved: Vec<_> = variants
-            .iter()
-            .map(|(name, ..)| library.resolve(name))
-            .collect();
+        // A model that reads but does not resolve (a cycle, a composite past its budget) is the
+        // missing model for its variants only, as an item's is; the other blocks still bake.
+        let mut resolved_by_name = std::collections::HashMap::with_capacity(names.len());
+        for name in &names {
+            let model = library.resolve(name).or_else(|e| {
+                log::warn!(
+                    "Horizon: block model {name} not resolved ({e}); using the missing model"
+                );
+                library.resolve(horizon_assets::resolve::MISSING_MODEL)
+            })?;
+            resolved_by_name.insert(name.as_str(), model);
+        }
         // Every texture the models name, decoded side by side before the bake adds them one
         // by one in its own order, as many as the renderer's arrays hold.
-        let named: Vec<&str> = resolved
+        let named: Vec<&str> = names
             .iter()
-            .flatten()
-            .flat_map(|model| model.textures.values())
+            .flat_map(|name| resolved_by_name[name.as_str()].textures.values())
             .map(|material| material.sprite.as_str())
             .collect();
         sprites.plan_within_capacity(named.iter().copied());
         sprites.prefetch(named);
         let mut baked = Vec::with_capacity(variants.len());
         let mut index = BTreeMap::new();
-        for ((name, turns, lock), model) in variants.into_iter().zip(resolved) {
-            let model = bake_resolved(sprites, &model?, turns, lock)?;
+        for (name, turns, lock) in variants {
+            let model = bake_resolved(sprites, &resolved_by_name[name.as_str()], turns, lock)?;
             index.insert((name.clone(), turns, lock), baked.len() as u32);
             let variant = Variant {
                 model: name,
@@ -746,6 +762,24 @@ impl StateModels {
         }
         self.each_seeded(state, position_seed(position), |(_, model)| out.push(model))
     }
+    /// The baked-model slots a block draws at `position`, written into a
+    /// caller-owned list reused across calls, so a per-frame caller (falling
+    /// blocks) caches by slot list instead of allocating a model list per
+    /// block. The slots are [`Self::collect_seeded`]'s models in the same
+    /// order, duplicates included.
+    pub fn model_slots_at(
+        &self,
+        state: BlockStateId,
+        position: BlockPos,
+        out: &mut Vec<u32>,
+    ) -> Result<()> {
+        out.clear();
+        if let Some(Some(model)) = self.single_models.get(state.0 as usize) {
+            out.push(*model);
+            return Ok(());
+        }
+        self.each_slot_seeded(state, position_seed(position), |model| out.push(model))
+    }
     /// Like [`Self::models_at`], writing baked-model slot indices into a stack-backed
     /// `SmallVec` so single-variant and small multipart blocks avoid heap allocation
     /// and can inspect [`Self::cull_flags`] before reading [`BakedModel`] geometry.
@@ -960,18 +994,14 @@ mod tests {
             &mut sprites,
             &mut catalog,
         );
-        assert!(
-            catalog.collect(BlockStateId(0), BlockPos::new(0, 0, 0))?[0]
-                .1
-                .faces[0]
-                .fusion
-                .is_some()
-        );
+        let first = &catalog.collect(BlockStateId(0), BlockPos::new(0, 0, 0))?[0];
+        assert!(first.1.faces[0].fusion.is_some());
         let connected = crate::connected::ConnectedTextures::load(
             root.source(),
             horizon_optifine::ctm::load(root.source()),
             &registry,
             &mut sprites,
+            |_| false,
             |_, _| Some(base),
         );
         assert!(!connected.is_empty());
@@ -994,6 +1024,68 @@ mod tests {
             1,
             "asset reads did not touch prepared tables"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_that_does_not_resolve_is_the_missing_model_for_its_block_only() -> Result<()> {
+        use crate::resource_source::ResourceSource;
+        use {horizon_core::nbt::Tag, horizon_world::DATA_VERSION};
+        let fixture = Fixture(
+            std::env::temp_dir().join(format!("horizon-unresolved-{}", std::process::id())),
+        );
+        fixture.write(
+            "demo:block/good",
+            r##"{"textures":{"all":"demo:block/good"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#all"}}}]}"##,
+        );
+        // Each alias copies the 64 KiB sprite: past what one resolve may copy.
+        let mut textures = vec![format!(r#""all":"demo:block/{}""#, "a".repeat(64 << 10))];
+        textures.extend((0..32).map(|i| format!(r##""a{i}":"#all""##)));
+        fixture.write(
+            "demo:block/huge",
+            &format!(r#"{{"textures":{{{}}}}}"#, textures.join(",")),
+        );
+        let mut names = Vec::new();
+        let mut states = Vec::new();
+        for block in ["good", "huge"] {
+            let path = fixture
+                .0
+                .join(format!("assets/demo/blockstates/{block}.json"));
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(
+                path,
+                format!(r#"{{"variants":{{"":{{"model":"demo:block/{block}"}}}}}}"#),
+            )?;
+            names.push(format!("demo:{block}"));
+            states.push(
+                BlockState {
+                    name: format!("demo:{block}"),
+                    properties: Default::default(),
+                }
+                .to_nbt(),
+            );
+        }
+        let registry = BlockRegistry::from_nbt(&Tag::compound([
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("states", Tag::List(states)),
+            (
+                "defaults",
+                Tag::compound([("demo:good", Tag::Int(0)), ("demo:huge", Tag::Int(1))]),
+            ),
+        ]))?;
+        let facts: BTreeMap<String, Value> = serde_json::from_str(
+            r#"{"demo:good":{"schema":{},"states":[{}]},"demo:huge":{"schema":{},"states":[{}]}}"#,
+        )?;
+        let source = ResourceSource::directory(fixture.0.clone());
+        let mut sprites = Sprites::new(source.clone());
+        let blocks: Vec<&str> = names.iter().map(String::as_str).collect();
+        let catalog = StateModels::from_facts(&source, &registry, &blocks, &mut sprites, &facts)?;
+        let faces = |state| -> Result<usize> {
+            let picked = catalog.collect(BlockStateId(state), BlockPos::new(0, 0, 0))?;
+            Ok(picked[0].1.faces.len())
+        };
+        assert_eq!(faces(0)?, 1, "the good block keeps its own model");
+        assert_eq!(faces(1)?, 6, "the other one is the missing cube");
         Ok(())
     }
 
@@ -1351,6 +1443,7 @@ mod tests {
         assert!(first_flags[2].has_uncullable());
 
         let mut vec_buf = Vec::new();
+        let mut slots_buf = Vec::new();
         let mut inline_buf: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
         let mut spill_buf: smallvec::SmallVec<[u32; 2]> = smallvec::SmallVec::new();
 
@@ -1388,6 +1481,10 @@ mod tests {
                     .collect();
                 assert_eq!(got_inline, expected);
                 assert_eq!(got_spill, expected);
+                // The caller-owned slot list the falling-block cache keys by
+                // agrees with both, single-model and multipart alike.
+                catalog.model_slots_at(id, pos, &mut slots_buf).unwrap();
+                assert_eq!(slots_buf.as_slice(), &inline_buf[..]);
             }
         }
     }

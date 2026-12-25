@@ -137,8 +137,7 @@ impl Launcher {
         ))
     }
 
-    /// Whether the question covers the window: not answered for this consent version, and the
-    /// opening is over.
+    /// Whether the question covers the window: not answered for this consent version.
     pub(crate) fn asking_consent(&self) -> bool {
         false
     }
@@ -259,7 +258,7 @@ impl Launcher {
                     .children(rows),
             )
             .child(text(theme::CAPTION).text_color(t.muted).child(tr(telemetry::NEVER)))
-            .child(
+            .child(crate::keyboard(
                 div()
                     .id("ask-view")
                     .text_size(px(theme::UI.px))
@@ -271,7 +270,8 @@ impl Launcher {
                         this.toggle_view();
                         cx.notify();
                     })),
-            )
+                &t,
+            ))
             .children(self.collection.view.as_ref().map(|v| json_view(v, &t, &self.collection.json_scroll)));
         let answers = div()
             .flex()
@@ -342,7 +342,7 @@ impl Launcher {
                 Some(always_off(&t).into_any_element()),
                 &t,
             ));
-        let waiting = horizon_telemetry::outbox::pending(&telemetry::home()).len();
+        let waiting = telemetry::waiting_count();
         let id = match consent.install_id.as_str() {
             "" => tr("No install ID: nothing has been collected").to_string(),
             id => trf(
