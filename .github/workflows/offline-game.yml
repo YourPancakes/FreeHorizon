@@ -92,7 +92,6 @@ jobs:
             archive: horizon-linux-x86_64.tar.gz
             folder: horizon-linux-x86_64
             extension: ''
-            cargo_jobs: '2'
           - os: windows-2025
             name: windows-x64
             pe_arch: x64
@@ -112,7 +111,6 @@ jobs:
     env:
       HORIZON_VERSION: ${{ needs.source.outputs.version }}
       RUSTFLAGS: ${{ matrix.rustflags }}
-      CARGO_BUILD_JOBS: ${{ matrix.cargo_jobs }}
       HORIZON_TELEMETRY_URL: 'off'
     defaults:
       run:
@@ -140,6 +138,7 @@ jobs:
           set -euo pipefail
           if [[ "$RUNNER_OS" == 'Linux' ]]; then
             # Build sequentially on the 16 GB ubuntu-24.04 runner so ThinLTO does not OOM/SIGTERM.
+            export CARGO_BUILD_JOBS=2
             for spec in \
               "horizon-prepare:horizon-prepare" \
               "horizon-ctl:horizon-ctl" \
@@ -249,6 +248,8 @@ jobs:
           retention-days: 7
       - name: Build dedicated Linux server engine without audio or controllers
         if: matrix.name == 'linux-x64'
+        env:
+          CARGO_BUILD_JOBS: '2'
         run: cargo build --release --locked -p horizon-game --no-default-features --bin horizon-client
       - name: Package dedicated Linux server
         if: matrix.name == 'linux-x64'
