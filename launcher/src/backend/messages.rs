@@ -7,8 +7,9 @@ pub struct PlayFound {
     /// owns the game (the window opens its owner screen); none when it wasn't asked or the
     /// keychain didn't answer.
     pub owner: Option<bool>,
-    /// What the window says although the game starts (playing offline, a sign-in the keychain
-    /// didn't keep, an unsigned developer build, an invite that can't be read).
+    /// What the window says although the game starts (playing offline, an unsigned developer
+    /// build, an invite that can't be read). A sign-in the keychain didn't keep is said whether it
+    /// starts or not (`account::with_unsaved`).
     pub notice: Option<String>,
     /// The instance's variables, for its after-exit command.
     pub vars: crate::launch::Vars,
@@ -38,6 +39,7 @@ pub enum Msg {
     OfficialPlayers(Option<u64>),
     Storage(Result<Box<crate::storage::Report>, String>),
     Releases(Result<Vec<Release>, String>),
+    ForkVersions(Vec<String>),
     /// The release list as GitHub (or its mirror) answered it just now, never a kept copy: a
     /// failed Stable download may be offered again.
     ReleasesFromNetwork(Vec<Release>),
@@ -58,6 +60,8 @@ pub enum Msg {
     Updates(Result<Box<Updates>, String>),
     LauncherProgress(f32),
     LauncherUpdated(Result<Option<Staged>, String>),
+    /// The restarted launcher could not start, and why.
+    LauncherRestartFailed(String),
     /// `reuse_prepared_everywhere` prepared these versions.
     Reused(Vec<(String, String)>),
     /// None when secrets are kept in the OS keychain, else what to say: they last only until
@@ -79,11 +83,11 @@ pub enum Msg {
     /// How long a step of Play took on the start's thread (`play_step::Steps`): recorded as
     /// `launcher.play.<name>_ms`.
     PlayTime(&'static str, std::time::Duration),
-    /// Play's start thread ended: the game's command or why it can't start, and what the window
-    /// shows and keeps besides.
+    /// Play's start thread ended: the game it started (`start_game`) or why it didn't, and what
+    /// the window shows and keeps besides. The game's own lines and its end come after this.
     JarClient {
         run: Option<String>,
-        prepared: Box<Result<Command, String>>,
+        started: Box<Result<Launched, String>>,
         found: Box<PlayFound>,
     },
     /// A modpack step's line (`modpacks`).
@@ -102,14 +106,19 @@ pub enum Msg {
     ),
     /// The native-mods build ended: the version built, or why not.
     Native(Result<String, crate::native_mods::Failed>),
+    /// The instances held back from a newer build, checked (`held_update::settle`).
+    Held(Vec<crate::held_update::Waiting>),
+    /// Where the update of a held instance is, and its end (`held_update::update`).
+    HeldStep(String),
+    HeldUpdated(Result<Option<crate::held_update::Again>, String>),
     /// An imported game build is installed (`build_import::import`): its version, or why not.
     Imported(Result<String, String>),
-    /// A Java instance's game is ready to start (`java_game`, wrapped): the instance's id and
-    /// game folder, and the command or why not.
-    /// A Java instance's game ready to start, and its variables for the post-exit command.
+    /// A Java instance's game started from its start's thread (`java_game`, wrapped, then
+    /// `start_game`): the instance's id and game folder, and the game with its variables for the
+    /// post-exit command, or why it didn't start.
     JavaGame(
         String,
         PathBuf,
-        Result<(Command, crate::launch::Vars), String>,
+        Result<(Launched, crate::launch::Vars), String>,
     ),
 }

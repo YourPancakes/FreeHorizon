@@ -826,15 +826,100 @@ def upstream_repository_present(repo: str, token: str) -> bool:
     return True
 
 
+def _hosted_gate(repo: str, token: str):
+    """Use the fork's reviewed copy of Horizon's gate, never code from a proposed commit."""
+    import importlib.util
+    import sys
+
+    tools = HERE.parent
+    path = tools / "parity_gate.py"
+    if not path.is_file():
+        raise SyncError("Missing tools/parity_gate.py from the verified Horizon checkout")
+    spec = importlib.util.spec_from_file_location("horizon_parity_gate", path)
+    gate = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(tools))
+    try:
+        spec.loader.exec_module(gate)
+    finally:
+        sys.path.pop(0)
+
+    def download(artifact):
+        url = f"https://api.github.com/repos/{repo}/actions/artifacts/{int(artifact)}/zip"
+        request = urllib.request.Request(url)
+        if token:
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
+        with urllib.request.urlopen(request, timeout=60) as response:
+            data = response.read(2 * gate.MAX_VERDICT + 1)
+        if len(data) > 2 * gate.MAX_VERDICT:
+            raise SyncError("Oversized hosted parity verdict archive")
+        return data
+
+    gate.api = lambda path: github_api(f"repos/{repo}/{path}".rstrip("/"), token)
+    gate.download = download
+    return gate
+
+
+def _hosted_ready(sha: str, repo: str, token: str) -> tuple[bool, str]:
+    if not SHA_RE.fullmatch(sha):
+        raise SyncError("Invalid hosted parity commit")
+    gate = _hosted_gate(repo, token)
+    # The fork does not share the official Git history. Inspect the harness list
+    # at the exact proposed SHA, without executing any fetched Python files.
+    original = gate.tree_harnesses
+
+    def harnesses(commit):
+        base = gate.train.ROOT
+        if subprocess.run(["git", "-C", str(base), "cat-file", "-e", f"{commit}^{{tree}}"],
+                          capture_output=True).returncode == 0:
+            return original(commit)
+        with tempfile.TemporaryDirectory() as folder:
+            checkout = Path(folder)
+            git(checkout, "init", "--quiet")
+            git(checkout, "fetch", "--quiet", "--no-tags", "--depth=1",
+                f"https://github.com/{repo}.git", commit)
+            gate.train.ROOT = checkout
+            try:
+                return original(commit)
+            finally:
+                gate.train.ROOT = base
+
+    gate.tree_harnesses = harnesses
+    problem, record = gate.hosted(sha)
+    if problem is not None:
+        return False, f"parity-hosted.yml: {problem}"
+    gate.report(sha, record)
+    return True, f"verify, launcher and full hosted parity passed ({record['planned']} harnesses)"
+
+
+def _hosted_history(repo: str, token: str):
+    """Newest first along main, regardless of workflow dispatch or completion order."""
+    gate = _hosted_gate(repo, token)
+    proposals = gate.hosted_candidates()
+    if not proposals:
+        return
+    floor = gate.api("commits/refs/tags/nightly")["sha"]
+    if not SHA_RE.fullmatch(floor):
+        raise SyncError("Missing official Nightly revision")
+    with tempfile.TemporaryDirectory() as folder:
+        bare = Path(folder)
+        git(bare, "init", "--bare", "--quiet")
+        git(bare, "fetch", "--quiet", "--filter=tree:0", "--no-tags", "--depth=2048",
+            f"https://github.com/{repo}.git", "refs/heads/main")
+        for revision in git(bare, "rev-list", "--first-parent", "FETCH_HEAD").splitlines():
+            if revision in proposals:
+                yield revision
+            if revision == floor:
+                return
+
+
 def upstream_ci_ready(sha: str, token: str, *, upstream: str | None = None) -> tuple[bool, str]:
     """Require all mandatory upstream main checks to pass on this *exact* SHA.
 
     'checks' runs verify and launcher tests; 'parity-main' runs vanilla parity.
     Workflow success alone is insufficient: skipped jobs must not count as green.
-    A repository that no longer exists cannot contradict the recorded green
-    history, so its absence is reported rather than treated as a failure.
+    A missing repository cannot establish a green commit.
     """
-    if not ci_gate_enabled():
+    if not ci_gate_enabled() and (upstream or os.environ.get("UPSTREAM_URL", DEFAULT_UPSTREAM)) != DEFAULT_UPSTREAM:
         return True, "upstream CI gate disabled (UPSTREAM_CI_GATE=off)"
     url = os.environ.get("UPSTREAM_URL", DEFAULT_UPSTREAM) if upstream is None else upstream
     project = gitlab_project(url)
@@ -847,7 +932,7 @@ def upstream_ci_ready(sha: str, token: str, *, upstream: str | None = None) -> t
         return gitlab_pipeline_ready(project, pipelines[0])
     repo = upstream_repo(url)
     if not upstream_repository_present(repo, token):
-        return True, (f"{repo}: upstream repository is gone (GitHub HTTP 404), "
+        return False, (f"{repo}: upstream repository is gone (GitHub HTTP 404), "
                       "so its CI cannot be checked")
     for workflow, required_jobs in (
         ("ci.yml", ("verify",)),
@@ -862,6 +947,8 @@ def upstream_ci_ready(sha: str, token: str, *, upstream: str | None = None) -> t
             if isinstance(run, dict) and run.get("head_sha") == sha
             and run.get("head_branch") == "main" and run.get("event") == "push"
         ]
+        if not runs and workflow == "parity-main.yml" and url == DEFAULT_UPSTREAM:
+            return _hosted_ready(sha, repo, token)
         if not runs:
             return False, f"{workflow}: no main/push CI run for {sha[:12]}"
         run = max(runs, key=lambda r: (_api_str(r.get("created_at")), _api_int(r.get("run_attempt")),
@@ -906,7 +993,9 @@ def upstream_ci_ready(sha: str, token: str, *, upstream: str | None = None) -> t
 
 
 def latest_green_upstream_sha(token: str, *, upstream: str | None = None) -> tuple[str | None, str]:
-    """Find the newest push on main with BOTH CI suites green, not merely HEAD.
+    """Select the newest fully tested revision on main. Official releases use hosted parity.
+
+    Legacy providers: find the newest push on main with BOTH CI suites green, not merely HEAD.
 
     Query only successful parity-main runs, rather than scanning thousands
     of cancelled or pending runs. For each candidate SHA, also require a
@@ -918,6 +1007,16 @@ def latest_green_upstream_sha(token: str, *, upstream: str | None = None) -> tup
     if project is not None:
         return latest_green_gitlab_sha(project, pages)
     repo = upstream_repo(url)
+    if url == DEFAULT_UPSTREAM:
+        for sha in _hosted_history(repo, token):
+            approved, reason = upstream_ci_ready(sha, token, upstream=url)
+            if approved:
+                return sha, reason
+        return None, "No fully green Horizon commit at or after the current Nightly"
+    return _legacy_history(repo, token, pages, upstream)
+
+
+def _legacy_history(repo: str, token: str, pages: int, upstream: str | None) -> tuple[str | None, str]:
     seen: set[str] = set()
     examined = 0
     for page in range(1, pages + 1):
@@ -1150,7 +1249,7 @@ def apply_source_edits(repo: Path) -> None:
         path = repo / relative
         if not path.is_file() or path.resolve() != path:
             raise SyncError(f"Source edit path is missing or redirected: {relative}")
-        original = path.read_bytes().decode("utf-8")
+        original = path.read_text(encoding="utf-8")
         replacements = []
         for hunk in hunks:
             title, *lines = hunk.splitlines(keepends=True)
@@ -1416,7 +1515,7 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
                 return {"result": "waiting_upstream_ci", "upstream": latest,
                         "reason": reason, "pushed": False}
         else:
-            if not ci_gate_enabled():
+            if upstream != DEFAULT_UPSTREAM and not ci_gate_enabled():
                 latest, reason = head, "upstream CI gate disabled (UPSTREAM_CI_GATE=off)"
             else:
                 latest, reason = latest_green_upstream_sha(token, upstream=upstream)
@@ -2063,13 +2162,13 @@ index d7e1f36a8691fb1439bda566dc316ef47342c483..f5310e06ed5e7f7c812da95252a8441a
              saves=true
 '''
     r'''diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-render/src/skins.rs
-index 37fec4797fadd6ccea2841a129ce92db64518fc4..dc323c39cdf92a291f80a693cdb55680cb9ab4ae 100644
+index e35609b0d175d662336dd3b201508d215367d555..5260d906aca4d20eee7e676a26ed6f0a16439fdc 100644
 --- a/crates/horizon-client-render/src/skins.rs
 +++ b/crates/horizon-client-render/src/skins.rs
-@@ -3646,5 +3646,433 @@ mod processor_tests {
-         assert_eq!(panicked.load(Ordering::Relaxed), 1);
-         // a vanilla-sized skin never reaches them
-         assert!(process_skin(64, 64, &vec![0u8; 64 * 64 * 4]).is_some());
+@@ -3783,5 +3783,433 @@ mod processor_tests {
+             .is_none()
+         );
+         let _ = std::fs::remove_dir_all(&root);
      }
  }
 +
@@ -2502,7 +2601,7 @@ index 37fec4797fadd6ccea2841a129ce92db64518fc4..dc323c39cdf92a291f80a693cdb55680
 +}
 '''
     r'''diff --git a/crates/horizon-client/src/game/network/remote/skins.rs b/crates/horizon-client/src/game/network/remote/skins.rs
-index 3d6cc701a350445295ebd568768be200284f97a6..06a97446066edfe2fa61b11cce62ba6c0d7b357d 100644
+index 9870780e814fe7a906319b291d3d0636af01c623..051efa67abc53a8c46e5e00305d6937efeac303c 100644
 --- a/crates/horizon-client/src/game/network/remote/skins.rs
 +++ b/crates/horizon-client/src/game/network/remote/skins.rs
 @@ -214,11 +214,11 @@ impl Game<'_> {
@@ -2555,11 +2654,11 @@ index 3d6cc701a350445295ebd568768be200284f97a6..06a97446066edfe2fa61b11cce62ba6c
 +            fill_from_account(&mut entry.textures, &textures);
 +        }
          let mut resolved: Vec<(u128, String)> = Vec::new();
-         // PlayerSkin.model of each resolved skin: the textures' `slim`.
+         // PlayerSkin.model of each resolved skin: the textures' `slim`, plus
+         // the local player's launcher offline skin (both kept as `skin_slim`).
          let mut slim = std::collections::HashSet::new();
          // PlayerSkin.cape of each resolved skin.
-         let mut capes: HashMap<u128, String> = HashMap::new();
-@@ -396,11 +415,20 @@ impl Game<'_> {
+@@ -397,11 +416,21 @@ impl Game<'_> {
              mob.slim = is_slim;
              mob.skin_3d = skin_3d;
              mob.cape = cape;
@@ -2569,7 +2668,8 @@ index 3d6cc701a350445295ebd568768be200284f97a6..06a97446066edfe2fa61b11cce62ba6c
 +            let (mut skin, mut is_slim) = self.drawn_skin(own, skin_of(&skins, own));
 +            // The profile wears no skin of its own (offline, the integrated server): the name's
 +            // skin from Ely.by, unless the launcher gave one.
-+            if !replay && !launcher_skin
++            if !replay
++                && !launcher_skin
 +                && !skin.starts_with("skins/")
 +                && let Some((ely, slim)) = self.ely_local_location()
 +            {
@@ -2581,7 +2681,7 @@ index 3d6cc701a350445295ebd568768be200284f97a6..06a97446066edfe2fa61b11cce62ba6c
                  .get(&own)
                  .filter(|_| self.settings.file.bool("modelPart_cape"))
                  .filter(|c| self.again_skin(c))
-@@ -590,10 +618,41 @@ impl Game<'_> {
+@@ -592,10 +621,41 @@ impl Game<'_> {
              let skin = horizon_client::tab_list::default_skin(uuid);
              return (skin.to_owned(), skin.contains("/slim/"));
          }
@@ -2706,10 +2806,10 @@ index 7d8232dac9ba3ba81514b53dc38b1584da14c578..25aa3bef9e305d2f954a2b1ad0aada15
          fs::write(home.join(FILE), "fps:true\nnoAi:true\n").unwrap();
 '''
     r'''diff --git a/launcher/src/account.rs b/launcher/src/account.rs
-index 8744f2d7792f032e4a1dad007f0881cd5699f5f1..902ea29a62d483439d890d5f2cc3787840bc6797 100644
+index a99daddb0e23b0109ec2cf13333f60ddf0bf7c13..d9a20609787cf366af4d7c20f5f559f5f6efee48 100644
 --- a/launcher/src/account.rs
 +++ b/launcher/src/account.rs
-@@ -2333,10 +2333,67 @@ impl Accounts {
+@@ -2679,10 +2679,67 @@ impl Accounts {
              .into_iter()
              .chain(self.accounts.iter().filter(|a| Some(*a) != self.selected()))
              .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
@@ -2777,7 +2877,7 @@ index 8744f2d7792f032e4a1dad007f0881cd5699f5f1..902ea29a62d483439d890d5f2cc37878
          if !self.accounts.iter().any(|a| a.uuid == uuid) {
              return Err("That account isn't signed in.".into());
          }
-@@ -2600,10 +2657,13 @@ pub fn launch_for_game(
+@@ -2970,10 +3027,13 @@ pub fn launch_for_game(
      accounts: &mut Accounts,
  ) -> Result<Launch, NoOwner> {
      if accounts.selected().is_none() {
@@ -2791,7 +2891,7 @@ index 8744f2d7792f032e4a1dad007f0881cd5699f5f1..902ea29a62d483439d890d5f2cc37878
      // selected account owns it (its save may have failed — the pass already
      // carries that warning), and a DOES_NOT_OWN reason blocks even if the
      // cached copy still says otherwise. Only with no answer from the services
-@@ -3130,5 +3190,15 @@ fn java_player_with(
+@@ -3504,5 +3564,15 @@ fn java_player_with(
      })
  }
 ~
@@ -2809,10 +2909,10 @@ index 8744f2d7792f032e4a1dad007f0881cd5699f5f1..902ea29a62d483439d890d5f2cc37878
 +}
 '''
     r'''diff --git a/launcher/src/account/tests.rs b/launcher/src/account/tests.rs
-index 98e43a8816606261f93dee2f88d6c8e671a314d7..499ad2af01ce7b318953e3dc31cf6514b7786b97 100644
+index c75c467638d1007aef01f1fd03d12a42c21b848e..d3cbcb318ddbdc3ab31a2b0d30adc64623bf908d 100644
 --- a/launcher/src/account/tests.rs
 +++ b/launcher/src/account/tests.rs
-@@ -808,12 +808,20 @@ fn any_owner_opens_the_gate_and_the_one_who_plays_brings_the_session() {
+@@ -809,12 +809,20 @@ fn any_owner_opens_the_gate_and_the_one_who_plays_brings_the_session() {
  #[test]
  fn the_game_plays_only_as_an_account_that_owns_it() {
      let store = MemoryStore::default();
@@ -2837,10 +2937,10 @@ index 98e43a8816606261f93dee2f88d6c8e671a314d7..499ad2af01ce7b318953e3dc31cf6514
      assert_eq!(pass.session.unwrap().0.name, "Notch");
 '''
     r'''diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
-index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032eaf700a78 100644
+index f0c95f19be0c214521ec354b8fe06321ccdc1294..a1f625b66082a3e9142e73daadca2f4e970fe672 100644
 --- a/launcher/src/backend.rs
 +++ b/launcher/src/backend.rs
-@@ -15,15 +15,16 @@ use std::sync::{Arc, Mutex};
+@@ -14,15 +14,16 @@ use std::sync::{Arc, Mutex};
  pub mod prepare_job;
  mod prepare_store;
  use prepare_store::{prepare_minecraft_dir, OwnerDownload, PrepareMinecraft};
@@ -2858,7 +2958,7 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
  /// The players' page on connecting an AI agent (the website's docs/agents.md).
  pub const AGENT_DOCS_URL: &str = "https://playhorizon.dev/docs/agents";
  /// This launcher's version: the release workflow sets `HORIZON_LAUNCHER_VERSION` from the
-@@ -784,10 +785,11 @@ pub(crate) fn parse_releases(
+@@ -789,10 +790,11 @@ pub(crate) fn parse_releases(
      // Stable: tags that compare equal keep the list's order.
      out.sort_by(|a, b| compare_versions(&b.tag, &a.tag));
      out
@@ -2870,7 +2970,7 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
  }
 ~
  /// Horizon builds the releases list offers, newest first: Nightlies, then releases.
-@@ -849,12 +851,43 @@ fn game_releases_with(
+@@ -854,12 +856,80 @@ fn game_releases_with(
      }
      out
  }
@@ -2886,6 +2986,42 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
 +        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
 +        .and_then(|json| fork_launcher_release(&json, launcher_asset()?))
 +        .into_iter()
++        .collect()
++}
++
++/// FreeHorizon archives are shown separately from Horizon's installable catalog.
++pub fn fork_game_tags() -> Result<Vec<String>, String> {
++    let url = format!("https://api.github.com/repos/{LAUNCHER_REPO}/releases?per_page=30");
++    let entries: Vec<serde_json::Value> =
++        serde_json::from_slice(&get_bytes(&url)?).map_err(|error| error.to_string())?;
++    Ok(fork_tags_for(&entries, ASSET.or(GAME_FALLBACK)))
++}
++
++fn fork_tags_for(entries: &[serde_json::Value], asset: Option<&str>) -> Vec<String> {
++    let Some(asset) = asset else {
++        return Vec::new();
++    };
++    entries
++        .iter()
++        .filter_map(|entry| {
++            let tag = entry["tag_name"].as_str()?;
++            let version = tag.strip_prefix('v')?;
++            if entry["draft"] != false
++                || entry["prerelease"] != false
++                || version.split('.').count() != 3
++                || !version
++                    .split('.')
++                    .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
++                || !entry["assets"].as_array()?.iter().any(|file| {
++                    file["name"] == asset
++                        && file["state"] == "uploaded"
++                        && file["size"].as_u64().is_some_and(|size| size > 0)
++                })
++            {
++                return None;
++            }
++            Some(tag.to_owned())
++        })
 +        .collect()
 +}
 +
@@ -2907,6 +3043,7 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
 +        date: String::new(),
 +        time: String::new(),
 +        asset: Some((download_page(""), file["size"].as_u64()?)),
++        withdrawn: false,
 +        prerelease: false,
 +        nightly: None,
 +        minecraft: None,
@@ -2916,7 +3053,7 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
  /// The newest Horizon release that has a build for this platform.
  pub fn latest(releases: &[Release]) -> Option<&Release> {
      releases.iter().find(|r| r.asset.is_some())
-@@ -2377,27 +2410,13 @@ fn download_for_owner(
+@@ -2515,27 +2585,13 @@ fn download_for_owner(
      dir: &Path,
      fetch: sources::Fetch,
      cancel: &AtomicBool,
@@ -2946,7 +3083,7 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
  }
 ~
  /// Downloads Minecraft `id` (any version on Mojang's list, its version file's sha1 from it) into
-@@ -2515,51 +2534,23 @@ pub fn java_game(
+@@ -2653,51 +2709,23 @@ pub fn java_game(
  /// What [`download_for_owner`] does with the owner gate's answer: Mojang's files only for its
  /// `owner`, an account the services said owns the game just now.
  fn download_for(
@@ -3006,7 +3143,7 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
  /// The folder of the Microsoft Store's Minecraft Launcher (the one Windows offers, and the Xbox
  /// app's) under `local`, `%LOCALAPPDATA%`. Its game files are in `%APPDATA%\.minecraft` like the
  /// other launcher's, but the Java it downloads is in this folder's `runtime`, so a preparation
-@@ -3552,11 +3543,17 @@ pub fn client_command(tag: &str) -> Command {
+@@ -3690,11 +3718,17 @@ pub fn client_command(tag: &str) -> Command {
      if crate::developer_install::uses_developer(tag) {
          cmd.env("HORIZON_TELEMETRY_URL", "off");
      }
@@ -3025,7 +3162,7 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
          .env_remove("HORIZON_ACCOUNT_SESSIONS")
          .arg("--resources")
          .arg(resources(tag));
-@@ -3998,12 +3995,11 @@ impl From<NotReady> for String {
+@@ -4136,12 +4170,11 @@ impl From<NotReady> for String {
  /// What the command line says when `tag` (a version that is prepared itself, never a native
  /// build) is not prepared. The window prepares it instead (#18659).
  pub fn prepare_hint(tag: &str) -> String {
@@ -3039,7 +3176,7 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
  }
 ~
  /// Whether `tag` is prepared, with the run-time reports it needs completed when another copy has
-@@ -4424,11 +4420,12 @@ fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
+@@ -4612,11 +4645,12 @@ fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
      }
  }
 ~
@@ -3053,7 +3190,7 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
  /// The version in `horizon-launcher --version`'s output (`horizon-launcher 0.1.5`).
  fn parse_version_output(out: &str) -> Option<&str> {
      out.trim()
-@@ -5170,12 +5167,12 @@ pub(crate) fn place_staged_at(
+@@ -5370,12 +5404,12 @@ pub(crate) fn place_staged_at(
      crate::installer::after_update(target, launcher_version(&staged.tag).unwrap_or(VERSION));
      Ok(())
  }
@@ -3068,13 +3205,28 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
  /// Whether this copy of the launcher can't put a new one in its place: its folder is read-only (a
  /// disk image, or the read-only copy macOS runs a downloaded app from until it is moved, its "App
  /// Translocation"), or on Windows it runs from the temporary folder, where Explorer and archive
-@@ -6102,11 +6099,21 @@ mod tests {
+@@ -6251,11 +6285,36 @@ mod tests {
 ~
      /// The launcher downloads Mojang's game files (client jar, libraries, assets) only for an
      /// account the services said owns the game: never without one, and never past the gate by
      /// the developer option (`Settings::dev_offline`), whose pass has no owner.
      #[test]
 -    fn mojang_downloads_only_for_an_owner() {
++    fn fork_versions_are_published_platform_builds() {
++        let mut entry = serde_json::json!({"tag_name": "v0.2.19", "draft": false, "prerelease": false,
++            "assets": [{"name": "a.zip", "state": "uploaded", "size": 20}]});
++        let tags =
++            |value: &serde_json::Value| fork_tags_for(std::slice::from_ref(value), Some("a.zip"));
++        assert_eq!(tags(&entry), vec!["v0.2.19"]);
++        assert!(fork_tags_for(std::slice::from_ref(&entry), Some("b.zip")).is_empty());
++        entry["draft"] = true.into();
++        assert!(tags(&entry).is_empty());
++        entry["draft"] = false.into();
++        entry["tag_name"] = "v1.0.0/extra".into();
++        assert!(tags(&entry).is_empty());
++    }
++
++    #[test]
 +    fn fork_release_requires_the_current_platform() {
 +        let json =
 +            serde_json::json!({"tag_name": "v0.2.19", "assets": [{"name": "a.zip", "size": 20}]});
@@ -3091,7 +3243,7 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
          let pins = sources::Pins::read(&serde_json::json!({ "minecraft": {
              "version": "26.3",
              "client_sha1": "00",
-@@ -6118,73 +6125,14 @@ mod tests {
+@@ -6267,73 +6326,14 @@ mod tests {
              asked.lock().unwrap().push(url.to_string());
              Err("no network in tests".into())
          };
@@ -3168,7 +3320,7 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
          // In the sources: one call downloads the game, in `download_for`, and the only caller
          // of that asks the strict gate. Game-file hosts appear nowhere else.
          let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-@@ -6216,11 +6164,11 @@ mod tests {
+@@ -6365,11 +6365,11 @@ mod tests {
          let body = |f: &str| {
              let start = backend.find(&format!("\nfn {f}(")).unwrap();
              &backend[start..start + backend[start + 1..].find("\n}\n").unwrap()]
@@ -3182,11 +3334,28 @@ index 4f18d628b9e552af2f8b6a6a60a35bda0b548072..d0384d98da242031973bfbebe4c4032e
          assert!(body("download_for_owner").contains("download_for("));
          // Refilling an incomplete store asks the same gate and names no host or download itself.
 '''
+    r'''diff --git a/launcher/src/backend/messages.rs b/launcher/src/backend/messages.rs
+index a1048287e08216316ebfaaf3198da5de5cf00b4e..0a45a6d61bbfbd706d747bb218fa168d57ae01a2 100644
+--- a/launcher/src/backend/messages.rs
++++ b/launcher/src/backend/messages.rs
+@@ -37,10 +37,11 @@ impl Default for PlayFound {
+ pub enum Msg {
+     Playing(Option<u64>),
+     OfficialPlayers(Option<u64>),
+     Storage(Result<Box<crate::storage::Report>, String>),
+     Releases(Result<Vec<Release>, String>),
++    ForkVersions(Vec<String>),
+     /// The release list as GitHub (or its mirror) answered it just now, never a kept copy: a
+     /// failed Stable download may be offered again.
+     ReleasesFromNetwork(Vec<Release>),
+     /// Home's Stable update moved on to this build, `nightly` having moved on since the offer.
+     StableRetry(Release),
+'''
     r'''diff --git a/launcher/src/blocks_settings.rs b/launcher/src/blocks_settings.rs
-index 0c485bfab622601c4547d4cc118f49b49b6fda61..ecf52c6fb1e6a4387b7369bc46e77f2e0ae035b7 100644
+index 3b050b10498c246cb3226eee95d470520706a452..7acbb81ad6ea472a272c8f60a0cde0a0a75bea2f 100644
 --- a/launcher/src/blocks_settings.rs
 +++ b/launcher/src/blocks_settings.rs
-@@ -753,15 +753,33 @@ impl Launcher {
+@@ -859,15 +859,33 @@ impl Launcher {
          let selected = self.accounts.selected.clone();
          for (i, a) in self.accounts.accounts.clone().into_iter().enumerate() {
              let plays = selected.as_ref() == Some(&a.uuid);
@@ -3225,7 +3394,7 @@ index 0c485bfab622601c4547d4cc118f49b49b6fda61..ecf52c6fb1e6a4387b7369bc46e77f2e
                      button(format!("select-{i}"), "Play as", Kind::Secondary, &t).on_click(
                          cx.listener(move |this, _: &ClickEvent, _, cx| {
                              this.play_as(&uuid);
-@@ -809,11 +827,11 @@ impl Launcher {
+@@ -915,11 +933,11 @@ impl Launcher {
                          this.refresh_account(refresh_id.clone());
                      }
                      cx.notify();
@@ -3238,8 +3407,8 @@ index 0c485bfab622601c4547d4cc118f49b49b6fda61..ecf52c6fb1e6a4387b7369bc46e77f2e
              } else {
                  sign_out.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                      let Some(generation) = this.begin_auth_job(&uuid) else {
-@@ -841,13 +859,13 @@ impl Launcher {
-                 Some(self.profile_heads.draw(Some(&a.uuid), 32., self.scale, &t)),
+@@ -950,13 +968,13 @@ impl Launcher {
+                 ),
                  a.name.clone(),
                  Some(
                      div()
@@ -3255,11 +3424,61 @@ index 0c485bfab622601c4547d4cc118f49b49b6fda61..ecf52c6fb1e6a4387b7369bc46e77f2e
                              row.when_some(status.filter(|s| s.message != s.label()), |row, s| {
                                  row.child(div().child(tr(&s.message).to_string()))
 '''
+    r'''diff --git a/launcher/src/blocks_versions.rs b/launcher/src/blocks_versions.rs
+index 68585a1861554bb7ddeac33bd7935a4b7cc311e0..02559f13060eaf254894962be35f29bca6655950 100644
+--- a/launcher/src/blocks_versions.rs
++++ b/launcher/src/blocks_versions.rs
+@@ -183,10 +183,32 @@ impl Launcher {
+                         .map(|tag| self.local_build_row(tag, on_disk, cx)),
+                 )
+         })
+     }
+~
++    pub(super) fn fork_downloads(&self) -> Div {
++        let t = self.theme;
++        let releases = format!("https://github.com/{}/releases", backend::LAUNCHER_REPO);
++        let mut bar = div().flex().flex_wrap().items_center().gap(px(8.));
++        for tag in self.fork_versions.iter().take(4) {
++            let url = format!("{releases}/tag/{tag}");
++            bar = bar.child(
++                button(
++                    format!("fork-{tag}"),
++                    format!("FreeHorizon {tag}"),
++                    Kind::Secondary,
++                    &t,
++                )
++                .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url)),
++            );
++        }
++        bar.child(
++            button("fork-releases", "FreeHorizon / GitHub", Kind::Secondary, &t)
++                .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&releases)),
++        )
++    }
++
+     pub(crate) fn versions_page(&mut self, cx: &mut Context<Self>) -> Div {
+         let t = self.theme;
+         let header = page_header(
+             "Versions",
+             "Builds from GitHub. Each one installs into its own folder.",
+@@ -236,10 +258,11 @@ impl Launcher {
+         let page = div()
+             .flex()
+             .flex_col()
+             .gap(px(32.))
+             .child(header)
++            .child(self.fork_downloads())
+             .child(
+                 div()
+                     .flex()
+                     .items_center()
+                     .justify_between()
+'''
     r'''diff --git a/launcher/src/cli.rs b/launcher/src/cli.rs
-index 7ff24776d6288b1f1931b24c2f95adf60c450d17..a06aea7ed0e72d791e42cade2ccd07224a10c18d 100644
+index f58054f49aa4cfd7ab443f84eacce0e279272d80..f94173cba86eb3f006ffadf7ed52db4441858cdf 100644
 --- a/launcher/src/cli.rs
 +++ b/launcher/src/cli.rs
-@@ -733,19 +733,18 @@ enum Cmd {
+@@ -750,19 +750,18 @@ enum Cmd {
      Prepare {
          /// The game folder of the official launcher, Prism Launcher, MultiMC, the Modrinth App,
          /// ATLauncher or GDLauncher (default: the launcher's, then every launcher's default)
@@ -3281,7 +3500,7 @@ index 7ff24776d6288b1f1931b24c2f95adf60c450d17..a06aea7ed0e72d791e42cade2ccd0722
          #[arg(long)]
          allow_jar_downloads: bool,
          #[arg(long, help = "Installed version to play (default: instance version)")]
-@@ -2150,14 +2149,11 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
+@@ -2219,14 +2218,11 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                      })).collect::<Vec<_>>(),
                      "sign_in_configured": account::client_id().is_some(),
                      "owner": accounts.has_owner(account::store()),
@@ -3299,7 +3518,7 @@ index 7ff24776d6288b1f1931b24c2f95adf60c450d17..a06aea7ed0e72d791e42cade2ccd0722
                      } else {
 '''
     r'''diff --git a/launcher/src/collection.rs b/launcher/src/collection.rs
-index 13947fd2a55ed732237869977f638e04b93f83b0..b671328a380e0a621e42cdaee989b9b708b2ee16 100644
+index 1da72957eb4810161eb481869cef611ae58ba10f..aa10243408ea274a6475a7097d8e0a7d0ae40019 100644
 --- a/launcher/src/collection.rs
 +++ b/launcher/src/collection.rs
 @@ -51,10 +51,14 @@ fn kind_id(prefix: &str, kind: DataKind) -> &'static str {
@@ -3330,13 +3549,13 @@ index 13947fd2a55ed732237869977f638e04b93f83b0..b671328a380e0a621e42cdaee989b9b7
      fn answer_consent(&mut self, choices: Choices) {
          match telemetry::answer(choices) {
              Ok(consent) => self.collection.consent = consent,
-@@ -324,48 +328,22 @@ impl Launcher {
+@@ -318,48 +322,22 @@ impl Launcher {
 ~
      /// Settings' data collection: a switch per kind, then the player's data.
      pub(crate) fn collection_section(&mut self, cx: &mut Context<Self>) -> Div {
          let t = self.theme;
          let consent = self.collection.consent.clone();
--        let mut list = div().flex().flex_col().border_t_1().border_color(t.rule);
+-        let mut list = div().flex().flex_col();
 -        for (i, &(kind, name, summary, what)) in telemetry::SWITCHES.iter().enumerate() {
 -            let on = !consent.needs_asking() && consent.choices.allows(kind);
 -            let toggle = switch(kind_id("data", kind), on, &t).on_click(cx.listener(
@@ -3391,10 +3610,10 @@ index 13947fd2a55ed732237869977f638e04b93f83b0..b671328a380e0a621e42cdaee989b9b7
                  "Install ID {prefix}…{suffix}",
 '''
     r'''diff --git a/launcher/src/developer_offline.rs b/launcher/src/developer_offline.rs
-index 3d8f9a9f46ce9c8c8319273635d29a8dd48b7783..ee463da5ae6e9cc7d85adcf815f8f09f89b15404 100644
+index 7a0a6c84385b8d37c79a22052d8e5e1ad1ee35c9..c01f4371c18342b09ce7e601390e679173801bb5 100644
 --- a/launcher/src/developer_offline.rs
 +++ b/launcher/src/developer_offline.rs
-@@ -150,16 +150,17 @@ mod tests {
+@@ -188,16 +188,17 @@ mod tests {
          assert!(details.ends_with('…'));
          assert!(!startup_failure(&"界".repeat(500)).ends_with('…'));
      }
@@ -3414,7 +3633,7 @@ index 3d8f9a9f46ce9c8c8319273635d29a8dd48b7783..ee463da5ae6e9cc7d85adcf815f8f09f
              return;
          }
          for (tag, opt_in) in [
-@@ -176,11 +177,11 @@ mod tests {
+@@ -214,11 +215,11 @@ mod tests {
                  version.join("developer.json"),
                  serde_json::json!({"revision":"a".repeat(40)}).to_string(),
              )
@@ -3429,23 +3648,10 @@ index 3d8f9a9f46ce9c8c8319273635d29a8dd48b7783..ee463da5ae6e9cc7d85adcf815f8f09f
                  .env("XDG_DATA_HOME", root.path().join("data"));
 '''
     r'''diff --git a/launcher/src/frame.rs b/launcher/src/frame.rs
-index 57343bcf913a47648fa706e3934dacb3de8d48cb..00756ad6a002587dca18fd5acbc9d40a6ddb75fa 100644
+index 38f35b4325f5ca6b0067af568449edc0ee57cfa8..07995c8e663372e94c59bba617e5a83cb6cbaca4 100644
 --- a/launcher/src/frame.rs
 +++ b/launcher/src/frame.rs
-@@ -693,11 +693,11 @@ impl Launcher {
-         };
-         if open {
-             foot = foot.children(self.rail_update_card(soft, cx));
-             // Sculk's card (a sponsor), only where the rail is wide enough to show it.
-             // When the instances already overflow the rail, the list keeps the room.
--            if !self.settings.partner_hidden && p > 0.98 && !overflows {
-+            if false && !self.settings.partner_hidden && p > 0.98 && !overflows {
-                 let free = f32::from(window.viewport_size().height) - 420. - 52. * rows as f32;
-                 let mut side = div().relative().mb(px(6.)).child(partner::card(
-                     "partner-side",
-                     RAIL_OPEN - 24.,
-                     free < partner::TALL_HEIGHT,
-@@ -1088,76 +1088,11 @@ impl Launcher {
+@@ -1056,76 +1056,11 @@ impl Launcher {
          let account = div()
              .relative()
              .child(keyboard(chip, &t))
@@ -3501,7 +3707,7 @@ index 57343bcf913a47648fa706e3934dacb3de8d48cb..00756ad6a002587dca18fd5acbc9d40a
 -                        .rounded(px(radius::CONTROL))
 -                        .bg(white(fill::ROW_HOVER))
 -                        .cursor_pointer()
--                        .child(ui::hover_edge(&sp_id, radius::CONTROL, fill::HOVER, false))
+-                        .child(ui::hover_edge(&sp_id, radius::CONTROL, fill::HOVER))
 -                        .child(ui::icon("favourite", 15., white(ink::SOFT)).relative())
 -                        .when(!compact, |d| {
 -                            d.child(
@@ -3523,7 +3729,7 @@ index 57343bcf913a47648fa706e3934dacb3de8d48cb..00756ad6a002587dca18fd5acbc9d40a
          let key: &str = if cfg!(target_os = "macos") {
              "⌘K"
          } else {
-@@ -1236,11 +1171,10 @@ impl Launcher {
+@@ -1201,11 +1136,10 @@ impl Launcher {
                      .flex()
                      .flex_none()
                      .items_center()
@@ -3537,7 +3743,7 @@ index 57343bcf913a47648fa706e3934dacb3de8d48cb..00756ad6a002587dca18fd5acbc9d40a
      }
 '''
     r'''diff --git a/launcher/src/glass_account.rs b/launcher/src/glass_account.rs
-index e9bd43f124817bbbb9e53d622c8f9f17db46cf61..01f51cfa2dd4c55a3a58de3c4f6ddad2c1a8cac3 100644
+index 9421805606aeadc57c4a4cb328d9ef6146aeb8a0..6ba14fe37532e8219991f76a807624681d634c19 100644
 --- a/launcher/src/glass_account.rs
 +++ b/launcher/src/glass_account.rs
 @@ -39,16 +39,16 @@ impl Launcher {
@@ -3560,7 +3766,7 @@ index e9bd43f124817bbbb9e53d622c8f9f17db46cf61..01f51cfa2dd4c55a3a58de3c4f6ddad2
          let head = div()
              .flex_none()
              .size(px(56.))
-@@ -93,113 +93,220 @@ impl Launcher {
+@@ -91,110 +91,219 @@ impl Launcher {
          );
 ~
          div().flex().flex_col().child(header)
@@ -3596,9 +3802,10 @@ index e9bd43f124817bbbb9e53d622c8f9f17db46cf61..01f51cfa2dd4c55a3a58de3c4f6ddad2
 -        } else {
 -            detail.into_any_element()
 -        };
--        // Adding an account is the mockup's white button; signing one in again, the code and
--        // the waiting keep their own buttons.
--        let button: Option<AnyElement> = if configured && idle && self.sign_in_target.is_none() {
+-        // Adding an account is the mockup's white button; signing one in again, the code,
+-        // the waiting and a needed restart keep their own buttons.
+-        let adds = idle && self.sign_in_target.is_none() && !self.sign_in_needs_restart();
+-        let button: Option<AnyElement> = if configured && adds {
 -            Some(
 -                keyboard(
 -                    div()
@@ -3612,8 +3819,6 @@ index e9bd43f124817bbbb9e53d622c8f9f17db46cf61..01f51cfa2dd4c55a3a58de3c4f6ddad2
 -                        .mt(px(24.))
 -                        .rounded(px(radius::ROW))
 -                        .bg(gpui::white())
--                        // On a light plate, Microsoft's white button keeps an edge.
--                        .when(ui::light(), |d| d.border_1().border_color(ui::white(0.15)))
 -                        .cursor_pointer()
 -                        .hover(|s| s.opacity(0.9))
 -                        .font_family(horizon_theme::glass::FONT)
@@ -3710,8 +3915,6 @@ index e9bd43f124817bbbb9e53d622c8f9f17db46cf61..01f51cfa2dd4c55a3a58de3c4f6ddad2
              .flex_col()
              .rounded(px(16.))
              .bg(white(0.045))
-             .border_1()
-             .border_color(white(ui::edge::REST))
              .p(px(24.))
 -            .when(has_accounts, |d| {
 -                d.child(rows.mx(px(-16.)).mt(px(-16.)).mb(px(16.)))
@@ -3796,6 +3999,7 @@ index e9bd43f124817bbbb9e53d622c8f9f17db46cf61..01f51cfa2dd4c55a3a58de3c4f6ddad2
 +                            .child(self.profile_heads.draw(
 +                                Some(uuid.as_str()),
 +                                24.,
++                                0.,
 +                                self.scale,
 +                                &t,
 +                            ))
@@ -3865,10 +4069,10 @@ index e9bd43f124817bbbb9e53d622c8f9f17db46cf61..01f51cfa2dd4c55a3a58de3c4f6ddad2
  }
 '''
     r'''diff --git a/launcher/src/glass_servers.rs b/launcher/src/glass_servers.rs
-index 1539cac518d55ff8936da477dacd2d733278d1c2..17d828e4a07d582aaf6cd3bf3bccdc5f9f352f95 100644
+index 19a2bedef789f0e0f67ef3b6f6cb592f318cad1f..2f18f1f992fb18e42ce1d663b336abfb3d8ec042 100644
 --- a/launcher/src/glass_servers.rs
 +++ b/launcher/src/glass_servers.rs
-@@ -805,46 +805,12 @@ impl Launcher {
+@@ -815,46 +815,12 @@ impl Launcher {
              })
      }
 ~
@@ -3917,6 +4121,61 @@ index 1539cac518d55ff8936da477dacd2d733278d1c2..17d828e4a07d582aaf6cd3bf3bccdc5f
 ~
  /// The open server's port.
  fn port_of(this: &Launcher) -> u16 {
+'''
+    r'''diff --git a/launcher/src/glass_versions.rs b/launcher/src/glass_versions.rs
+index 67cf50b866db817d87b26324ed3a63a739900bbb..1658bc4a1720d89740c5a02da081d517cf674cee 100644
+--- a/launcher/src/glass_versions.rs
++++ b/launcher/src/glass_versions.rs
+@@ -415,27 +415,32 @@ impl Launcher {
+             .flex_none()
+             .items_center()
+             .gap(px(8.))
+             .child(refresh)
+             .child(import);
+-        let mut page = div().flex().flex_col().child(head).child(
+-            div()
+-                .flex()
+-                .items_center()
+-                .justify_between()
+-                .gap(px(16.))
+-                .mb(px(10.))
+-                .child(
+-                    ui::text(13., FontWeight::NORMAL, ink::QUIET).when(used > 0, |d| {
+-                        d.child(trf(
+-                            "Installed versions use {size}.",
+-                            &[("size", &megabytes(used))],
+-                        ))
+-                    }),
+-                )
+-                .child(actions),
+-        );
++        let mut page = div()
++            .flex()
++            .flex_col()
++            .child(head)
++            .child(self.fork_downloads().mb(px(16.)))
++            .child(
++                div()
++                    .flex()
++                    .items_center()
++                    .justify_between()
++                    .gap(px(16.))
++                    .mb(px(10.))
++                    .child(
++                        ui::text(13., FontWeight::NORMAL, ink::QUIET).when(used > 0, |d| {
++                            d.child(trf(
++                                "Installed versions use {size}.",
++                                &[("size", &megabytes(used))],
++                            ))
++                        }),
++                    )
++                    .child(actions),
++            );
+         page = page
+             .children(self.import_error.clone().map(|e| notice(e, &t).mb(px(10.))))
+             .children(self.glass_local_builds(
+                 "Native mod builds",
+                 &native_mods::is_native,
 '''
     r'''diff --git a/launcher/src/heads.rs b/launcher/src/heads.rs
 index 4c444def570d0acec3b1b45222702cf8e5b13e89..1cf6fa425e07d7c4f8d0b79a11248952451f1e3e 100644
@@ -3997,10 +4256,10 @@ index 4c444def570d0acec3b1b45222702cf8e5b13e89..1cf6fa425e07d7c4f8d0b79a11248952
              {
 '''
     r'''diff --git a/launcher/src/home.rs b/launcher/src/home.rs
-index d2d643edc4d4c933378431bfc0f8a10dbe2ac127..db4b1d11fa77eb3cfa0437e05c2dba2de56aae65 100644
+index c9830f6b20906bd5ef01c9652be434dbcd735460..5b82c9432f17885f90b7066ff00fa12eef030eae 100644
 --- a/launcher/src/home.rs
 +++ b/launcher/src/home.rs
-@@ -175,48 +175,12 @@ impl Launcher {
+@@ -181,48 +181,12 @@ impl Launcher {
                              cx.notify();
                          })),
                  ),
@@ -4070,26 +4329,66 @@ index 099001e405d022be0bf2a284d9820b77ecb33c73..1d6396d99e28ec33b3e96ea283afa60a
  use serde::{Deserialize, Serialize};
  use std::collections::HashMap;
 '''
+    r'''diff --git a/launcher/src/launcher_messages.rs b/launcher/src/launcher_messages.rs
+index 56941a02d9012c75426f24bcaeba8fd756341bf3..b27cdc95f95854a470848a6eb376f9a43f3c0eb9 100644
+--- a/launcher/src/launcher_messages.rs
++++ b/launcher/src/launcher_messages.rs
+@@ -37,10 +37,11 @@ impl Launcher {
+             Some(perf::Step::Wait) | None => {}
+         }
+         while let Ok(msg) = self.rx.try_recv() {
+             changed = true;
+             match msg {
++                Msg::ForkVersions(tags) => self.fork_versions = tags,
+                 Msg::Releases(r) => {
+                     horizon_launcher::launcher_log::outcome("Load releases", r.is_ok());
+                     if let (Ok(_), Some(checked)) = (&r, self.checked) {
+                         self.perf.record_since("launcher.release_list_ms", checked);
+                     }
+'''
+    r'''diff --git a/launcher/src/launcher_play.rs b/launcher/src/launcher_play.rs
+index 370efa84a455f4c5214a9cc94df2bdcc45de07fb..51a2582a0a8ed94dbb37d481b31bf635a393ab46 100644
+--- a/launcher/src/launcher_play.rs
++++ b/launcher/src/launcher_play.rs
+@@ -1012,11 +1012,16 @@ impl Launcher {
+         let tx = self.tx.clone();
+         let accounts = self.accounts.clone();
+         std::thread::spawn(move || {
+             let store = account::store();
+             let _ = tx.send(Msg::Keychain(account::no_keychain(&accounts.accounts)));
+-            let _ = tx.send(Msg::Owner(accounts.has_owner(store)));
++            let _ = tx.send(Msg::Owner(
++                accounts
++                    .selected()
++                    .is_none_or(account::Account::is_offline_profile)
++                    || accounts.has_owner(store),
++            ));
+         });
+     }
+~
+     /// The keychain answered after the launcher had given up on it (a wallet unlocked later than
+     /// [`account::KEYCHAIN_WAIT`]): the sign-ins it couldn't read are read again, without a restart.
+'''
     r'''diff --git a/launcher/src/launcher_render.rs b/launcher/src/launcher_render.rs
-index 5437bda1e801295e1a474c3f27b13225ffa65b0b..d4290a9b31dbaa152b5e9f076a4181cb614a1e50 100644
+index b532c896b208595ea1411881e94b30a0b51fa22e..79617eda9ce77ffecacda72195db84c9ff14c38d 100644
 --- a/launcher/src/launcher_render.rs
 +++ b/launcher/src/launcher_render.rs
-@@ -53,10 +53,11 @@ impl Render for Launcher {
-         self.friend_focused = self.friend_focus.is_focused(window);
+@@ -55,10 +55,11 @@ impl Render for Launcher {
          self.mods.note_focus(window);
          self.github.note_focus(window);
          self.args_focused = self.args_focus.is_focused(window);
          self.proxy_focused = self.proxy_focus.is_focused(window);
+         self.cert_focused = self.cert_focus.is_focused(window);
 +        self.player_name_focused = self.player_name_focus.is_focused(window);
          self.settings_query_focused = self.settings_query_focus.is_focused(window);
          let size = window.viewport_size();
          self.window_width = f32::from(size.width);
          self.window_long_side = f32::from(size.width).max(f32::from(size.height));
          self.scale_factor = window.scale_factor();
-@@ -362,10 +363,16 @@ impl Render for Launcher {
-         if self.asking_owner() {
+@@ -407,10 +408,16 @@ impl Render for Launcher {
              root = root.child(self.owner_screen(cx));
          }
+         root = root.children(self.held_dialog(window, cx));
          root = root.children(self.build_import_consent(window, cx));
          root = root.children(self.toast_float());
 +        if self.confirm_delete_all {
@@ -4098,12 +4397,12 @@ index 5437bda1e801295e1a474c3f27b13225ffa65b0b..d4290a9b31dbaa152b5e9f076a4181cb
 +        if self.rename_profile.is_some() {
 +            root = root.child(self.rename_modal(cx));
 +        }
-         div()
+         let launcher = div()
              .flex()
              .flex_col()
              .relative()
              .size_full()
-@@ -400,6 +407,102 @@ impl Launcher {
+@@ -477,6 +484,102 @@ impl Launcher {
              offset.y = px(0.);
          }
          handle.set_offset(offset);
@@ -4208,10 +4507,10 @@ index 5437bda1e801295e1a474c3f27b13225ffa65b0b..d4290a9b31dbaa152b5e9f076a4181cb
  }
 '''
     r'''diff --git a/launcher/src/launcher_setup.rs b/launcher/src/launcher_setup.rs
-index c306ecafcdebf7c1c5011eea5e20536f8f126a21..c3363055881833682bf09669ef5b854fc9be5a5c 100644
+index 633e7d7e66aa228f6683fcc35621c8a9f7ea0090..1b36cf19f108e6a05c8ebd480ade7ce0486ed508 100644
 --- a/launcher/src/launcher_setup.rs
 +++ b/launcher/src/launcher_setup.rs
-@@ -30,37 +30,10 @@ impl Launcher {
+@@ -31,37 +31,10 @@ impl Launcher {
              {
                  break;
              }
@@ -4228,7 +4527,7 @@ index c306ecafcdebf7c1c5011eea5e20536f8f126a21..c3363055881833682bf09669ef5b854f
 -                    if s.partner_hidden || s.partner_seen_secs >= partner::SEEN_BEFORE_HIDE {
 -                        return false;
 -                    }
--                    // On screen on every page: the card in the sidebar, the banner on Servers.
+-                    // Count while the launcher is open so the Servers page banner can be hidden.
 -                    s.partner_seen_secs += 10;
 -                    if s.partner_seen_secs % 60 == 0
 -                        || s.partner_seen_secs >= partner::SEEN_BEFORE_HIDE
@@ -4249,12 +4548,24 @@ index c306ecafcdebf7c1c5011eea5e20536f8f126a21..c3363055881833682bf09669ef5b854f
          if migration_error.is_some() {
              settings.instance_versions_migrated = false;
          }
-@@ -251,10 +224,23 @@ impl Launcher {
-                 256,
-                 44,
-             ),
-             proxy_focused: false,
-             proxy_focus: cx.focus_handle(),
+@@ -165,10 +138,11 @@ impl Launcher {
+             install_queue: VecDeque::new(),
+             stable_install: None,
+             stable_failed: None,
+             bar: (0., 0.),
+             releases: Load::Loading,
++            fork_versions: Vec::new(),
+             stale_list: None,
+             installed,
+             installed_minecraft,
+             installing: None,
+             removing: Vec::new(),
+@@ -268,10 +242,23 @@ impl Launcher {
+                 horizon_launcher::proxy::validate_cert_file(path)
+                     .err()
+                     .map(|err| tr(&err).to_string())
+             }),
+             cert_focus: cx.focus_handle(),
 +            player_name_input: {
 +                let accs = Accounts::load();
 +                let initial = accs
@@ -4273,7 +4584,7 @@ index c306ecafcdebf7c1c5011eea5e20536f8f126a21..c3363055881833682bf09669ef5b854f
              links: backend::Links::default(),
              preparing: false,
              prepare_log: VecDeque::new(),
-@@ -284,11 +270,11 @@ impl Launcher {
+@@ -303,11 +290,11 @@ impl Launcher {
              auth_next: 0,
              pending_recheck: None,
              sign_in: None,
@@ -4286,24 +4597,50 @@ index c306ecafcdebf7c1c5011eea5e20536f8f126a21..c3363055881833682bf09669ef5b854f
              starting_instance: None,
              pre_launch_stop: None,
              play_when_prepared: None,
-@@ -387,11 +373,16 @@ impl Launcher {
-             // Asking the keychain can block (D-Bus), so not on this thread.
-             let accounts = this.accounts.clone();
-             std::thread::spawn(move || {
-                 let store = account::store();
-                 let _ = keychain_tx.send(Msg::Keychain(account::no_keychain()));
--                let _ = keychain_tx.send(Msg::Owner(accounts.has_owner(store)));
-+                let _ = keychain_tx.send(Msg::Owner(
-+                    accounts
-+                        .selected()
-+                        .is_none_or(account::Account::is_offline_profile)
-+                        || accounts.has_owner(store),
-+                ));
+@@ -621,10 +608,19 @@ impl Launcher {
+                 });
              });
-             std::thread::spawn(move || {
-                 let reused = backend::reuse_prepared_everywhere();
-                 if !reused.is_empty() {
-                     let _ = tx.send(Msg::Reused(reused));
+         }
+     }
+~
++    fn fetch_fork_versions(&self) {
++        let tx = self.tx.clone();
++        std::thread::spawn(move || {
++            if let Ok(tags) = backend::fork_game_tags() {
++                let _ = tx.send(Msg::ForkVersions(tags));
++            }
++        });
++    }
++
+     /// The periodic check: as at startup, the release list (which Stable reads) is refreshed with
+     /// the updates, but a failed read keeps the list shown. `fresh` (a button the player pressed):
+     /// the list is asked of the bases now, even if it was read minutes ago.
+     pub(crate) fn check_updates(&mut self, fresh: bool) {
+         // One check at a time: a second start would let the first answer
+@@ -633,10 +629,11 @@ impl Launcher {
+             return;
+         }
+         self.checked = Some(Instant::now());
+         self.checking_updates = true;
+         let tx = self.tx.clone();
++        self.fetch_fork_versions();
+         // A failed Stable download is offered again only after a list read from the network.
+         let failed = self.stable_failed.is_some();
+         std::thread::spawn(move || {
+             if let Some(list) = failed
+                 .then(backend::releases_from_network)
+@@ -811,10 +808,11 @@ impl Launcher {
+         if self.checking_updates {
+             return;
+         }
+         self.checked = Some(Instant::now());
+         self.checking_updates = true;
++        self.fetch_fork_versions();
+         let tx = self.tx.clone();
+         std::thread::spawn(move || {
+             let updates = backend::releases_and_updates(false, |releases| {
+                 let _ = tx.send(Msg::Releases(releases));
+             });
 '''
     r'''diff --git a/launcher/src/location_page.rs b/launcher/src/location_page.rs
 index 9067bd13ceb105dd22e56c39ea7b40ababb291b5..fc9d2d084657182c0c18512b6acda11e9a48e62c 100644
@@ -4330,15 +4667,27 @@ index 9067bd13ceb105dd22e56c39ea7b40ababb291b5..fc9d2d084657182c0c18512b6acda11e
              .children(real_target.as_ref().map(|target| {
 '''
     r'''diff --git a/launcher/src/main.rs b/launcher/src/main.rs
-index be9c923a649527b43ad8c0ccbd3c81ba8deec1a5..2ba6f925639891ce1136a6fa741e0566f4cbb8bf 100644
+index 671d133c0e6c3b6fff5fd5f6114db9d471b2527c..b2fa7acf2e324b4cc558e34ac7ff025b1aa8c227 100644
 --- a/launcher/src/main.rs
 +++ b/launcher/src/main.rs
-@@ -593,10 +593,20 @@ struct Launcher {
-     args_focus: FocusHandle,
-     /// Settings' Proxy field, the same way (`proxy`).
-     proxy_input: line_edit::LineEdit,
-     proxy_focused: bool,
+@@ -338,10 +338,11 @@ struct Launcher {
+     /// from the network (`Msg::ReleasesFromNetwork`).
+     stable_failed: Option<Release>,
+     /// The install bar's previous and current fraction, so it moves rather than jumps.
+     bar: (f32, f32),
+     releases: Load<Vec<Release>>,
++    fork_versions: Vec<String>,
+     /// "Horizon's update list is N days old", when the releases list is (`dist::stale_notice`).
+     stale_list: Option<String>,
+     installed: Vec<String>,
+     /// Cached `research-lock.json` Minecraft version per installed tag, refreshed alongside
+     /// `installed` so render never touches disk.
+@@ -614,10 +615,20 @@ struct Launcher {
      proxy_focus: FocusHandle,
+     cert_input: line_edit::LineEdit,
+     cert_focused: bool,
+     cert_error: Option<String>,
+     cert_focus: FocusHandle,
 +    /// Offline player name input field
 +    player_name_input: line_edit::LineEdit,
 +    player_name_focused: bool,
@@ -4356,14 +4705,14 @@ index be9c923a649527b43ad8c0ccbd3c81ba8deec1a5..2ba6f925639891ce1136a6fa741e0566
      /// How many play Horizon now, while the server answers ("N playing now" on the Play page).
 '''
     r'''diff --git a/launcher/src/mcp.rs b/launcher/src/mcp.rs
-index e21e645feedb640c0abbb909116915da0a351bc6..11cfdf2b20e87f4cdeeacf41baf95868cda59cd7 100644
+index 3f96aece6ff5e7a319597a8bb322a2ab8b952a81..14fdd3f92bdde4314cc69d00e646aeb8b21c63be 100644
 --- a/launcher/src/mcp.rs
 +++ b/launcher/src/mcp.rs
-@@ -278,11 +278,11 @@ impl Session {
+@@ -283,11 +283,11 @@ impl Session {
                      "sign_in_configured": account::client_id().is_some(),
                      // Sign-ins outlast the launcher: in the keychain, or in the secrets file
                      // where it refused them (`secrets_file`: the file holds a sign-in).
-                     "keychain": account::store().persistent(),
+                     "keychain": account::no_keychain(&accounts.accounts).is_none(),
                      "secrets_file": account::in_secrets_file(),
 -                    // Play needs an account that owns the game (the owner gate).
 +                    // FreeHorizon permits playing without a Microsoft owner.
@@ -4374,7 +4723,7 @@ index e21e645feedb640c0abbb909116915da0a351bc6..11cfdf2b20e87f4cdeeacf41baf95868
              }
 '''
     r'''diff --git a/launcher/src/nightly.rs b/launcher/src/nightly.rs
-index 1b7d2e25db2b93c93309c2bba824edd41dc95c4e..0fe8e422b1358ab8ba460946da06ad55d12f1dae 100644
+index ace029725c4969448c7d9b48db7363aecde5a2c0..1b7bee8d2356ef7b0821defa6f0aafe2e674b613 100644
 --- a/launcher/src/nightly.rs
 +++ b/launcher/src/nightly.rs
 @@ -228,11 +228,11 @@ pub fn stable_builds(releases: &[Release]) -> Vec<StableBuild> {
@@ -4392,7 +4741,7 @@ index 1b7d2e25db2b93c93309c2bba824edd41dc95c4e..0fe8e422b1358ab8ba460946da06ad55
              week: None,
 '''
     r'''diff --git a/launcher/src/owner_page.rs b/launcher/src/owner_page.rs
-index 631b5342a74b8bf3b84f9f8e1c2fcb6d9425f2be..1b4ed1474353d7a3af0a115a5fc6c1e02eaacc0e 100644
+index 6ab3af1744fd7ff68d34245586faeb5e2d6ad3fa..816129c400a978d9ac14261f695e3cb0f7134013 100644
 --- a/launcher/src/owner_page.rs
 +++ b/launcher/src/owner_page.rs
 @@ -6,14 +6,11 @@ use super::*;
@@ -4413,23 +4762,21 @@ index 631b5342a74b8bf3b84f9f8e1c2fcb6d9425f2be..1b4ed1474353d7a3af0a115a5fc6c1e0
      pub(crate) fn sign_in_to_play(&mut self) {
 '''
     r'''diff --git a/launcher/src/partner.rs b/launcher/src/partner.rs
-index 8352d2e9f8ef97cb80703690bab90845433db99a..89593f1e5137fb3420e56499fb9be3cd36e0e6f6 100644
+index f79b1e159c3ff89a4c4e3010fd9919da929a3021..42aa1511697bc69123c8328676f0b15360d64987 100644
 --- a/launcher/src/partner.rs
 +++ b/launcher/src/partner.rs
-@@ -1,10 +1,11 @@
+@@ -1,9 +1,10 @@
  //! Sculk, a server host that sponsors Horizon (Ludovic, 2026-10-26): its wide banner on the Servers
- //! page, and a card made for the sidebar on the other pages, where the banner's baked-in text was too
- //! small to read. The pictures are in the binary, never fetched; a click opens Sculk's page in the
- //! browser. A "Partner" label above each says it is an ad. After `SEEN_BEFORE_HIDE` seconds on screen
--//! a "Hide" appears on either, and hiding one hides both for good.
+ //! page. The picture is in the binary, never fetched; a click opens Sculk's page in the browser.
+ //! A "Partner" label above it says it is an ad. After `SEEN_BEFORE_HIDE` seconds on screen a "Hide"
+ //! appears, and hiding it puts it away for good.
 +#![allow(dead_code)]
-+
  use crate::theme::Theme;
- use gpui::{
-     div, img, prelude::*, px, rgb, ClickEvent, Div, FontWeight, HighlightStyle, Image, ImageFormat,
-     Rgba, SharedString, Stateful, StyledText,
- };
-@@ -76,10 +77,11 @@ pub fn banner(id: &'static str, width: f32, t: &Theme) -> Stateful<Div> {
+ use gpui::{div, img, prelude::*, px, ClickEvent, Div, Image, ImageFormat, Stateful};
+ use std::sync::{Arc, LazyLock};
+~
+ pub const URL: &str = horizon_addresses::HOSTING_PARTNER;
+@@ -72,10 +73,11 @@ pub fn banner(id: &'static str, width: f32, t: &Theme) -> Stateful<Div> {
      crate::keyboard(el, &t)
  }
 ~
@@ -4443,16 +4790,16 @@ index 8352d2e9f8ef97cb80703690bab90845433db99a..89593f1e5137fb3420e56499fb9be3cd
          .w(px(width))
 '''
     r'''diff --git a/launcher/src/servers_page.rs b/launcher/src/servers_page.rs
-index b9421ec02368bbefa6ece8ede1cb3ecbc505c615..e7028a93ffc9d78fc1bb6ecc618148f38d29ca3a 100644
+index 09a5674466c10e95cd6dd277b94875b7ed28d736..c7b886154d5e23a43346e720e004f4fcea6d3f49 100644
 --- a/launcher/src/servers_page.rs
 +++ b/launcher/src/servers_page.rs
-@@ -1411,37 +1411,16 @@ impl Launcher {
+@@ -1408,37 +1408,16 @@ impl Launcher {
+             .clone()
              .filter(|_| self.servers.create.is_none())
          {
              page = page.child(self.problem_notice(p, cx));
          }
-         // The banner, with a "Hide" once it has been on screen a while: hiding it hides the
--        // sidebar's card too, for good. Nothing at all once hidden.
+-        // The banner, with a "Hide" once it has been on screen a while. Nothing at all once hidden.
 -        let partner = (!self.settings.partner_hidden).then(|| {
 -            let mut slot = div().relative().w(px(600.)).child(super::partner::banner(
 -                "partner-servers",
@@ -4481,11 +4828,11 @@ index b9421ec02368bbefa6ece8ede1cb3ecbc505c615..e7028a93ffc9d78fc1bb6ecc618148f3
 -                .children(partner);
 +                ));
          }
-         let mut list = div().flex().flex_col().border_t_1().border_color(t.rule);
+         let mut list = div().flex().flex_col();
          for (i, e) in self.servers.list.clone().into_iter().enumerate() {
              let status = self
                  .servers
-@@ -1483,11 +1462,11 @@ impl Launcher {
+@@ -1480,11 +1459,11 @@ impl Launcher {
                      .into_any_element(),
                  ),
                  &t,
@@ -4500,7 +4847,7 @@ index b9421ec02368bbefa6ece8ede1cb3ecbc505c615..e7028a93ffc9d78fc1bb6ecc618148f3
              files: false,
 '''
     r'''diff --git a/launcher/src/switch_page.rs b/launcher/src/switch_page.rs
-index 06c15363d6085cfc45f2b77f4895a77cd78583fd..8e03ace53188715b63a122b528ead318c39ec2cc 100644
+index 5a56f931ba43b9fd5adf4d584eab58353cc58153..5acb2c63853094d54985de1b5f63a84751a989c7 100644
 --- a/launcher/src/switch_page.rs
 +++ b/launcher/src/switch_page.rs
 @@ -17,17 +17,20 @@ pub(super) fn account_menu_rows(
@@ -4750,7 +5097,7 @@ index 06c15363d6085cfc45f2b77f4895a77cd78583fd..8e03ace53188715b63a122b528ead318
      /// The menu under the account chip, while open.
      pub(super) fn account_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
          if !self.account_menu {
-@@ -91,54 +283,95 @@ impl Launcher {
+@@ -89,54 +281,96 @@ impl Launcher {
              .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                  this.account_menu = false;
                  this.menu_closed_at = Some(event.position);
@@ -4777,7 +5124,7 @@ index 06c15363d6085cfc45f2b77f4895a77cd78583fd..8e03ace53188715b63a122b528ead318
                      .hover(move |s| s.bg(t.plate_soft))
 -                    .child(
 -                        self.profile_heads
--                            .draw(Some(who.as_str()), 24., self.scale, &t),
+-                            .draw(Some(who.as_str()), 24., 0., self.scale, &t),
 -                    )
                      .child(
                          div()
@@ -4792,6 +5139,7 @@ index 06c15363d6085cfc45f2b77f4895a77cd78583fd..8e03ace53188715b63a122b528ead318
 +                            .child(self.profile_heads.draw(
 +                                Some(who_pick.as_str()),
 +                                24.,
++                                0.,
 +                                self.scale,
 +                                &t,
 +                            ))
@@ -4869,10 +5217,10 @@ index 06c15363d6085cfc45f2b77f4895a77cd78583fd..8e03ace53188715b63a122b528ead318
                  .id("account-manage")
 '''
     r'''diff --git a/launcher/src/widgets.rs b/launcher/src/widgets.rs
-index 5726bd620e0ae2e63c54f5172dad51fd3929eeb8..5da622fe744fadc1ee3d30af308471995c07797d 100644
+index 82aad74ecec7d2bd9d297e6eea707946b8f026bc..70062e673902b2dee7fe6792d6a993fb82300fab 100644
 --- a/launcher/src/widgets.rs
 +++ b/launcher/src/widgets.rs
-@@ -696,16 +696,17 @@ pub(crate) fn sign_in_change(
+@@ -653,16 +653,17 @@ pub(crate) fn sign_in_change(
      *shown = Some(next.clone());
      Some(next)
  }
@@ -4898,7 +5246,7 @@ index 5726bd620e0ae2e63c54f5172dad51fd3929eeb8..5da622fe744fadc1ee3d30af30847199
  /// when it prepares first, "Sign in to play" when no account here owns the game (it does
 '''
     r'''diff --git a/launcher/tests/owner_gate.rs b/launcher/tests/owner_gate.rs
-index 110c68824024a110f10d1db584a506883d3f8414..808d2f6651f2f494ef165effff26847d8df34562 100644
+index 4450042a600a8a1fd9dd5264b7c1fa213771c774..808d2f6651f2f494ef165effff26847d8df34562 100644
 --- a/launcher/tests/owner_gate.rs
 +++ b/launcher/tests/owner_gate.rs
 @@ -42,55 +42,40 @@ fn launcher(root: &Path, args: &[&str]) -> Command {
@@ -4951,7 +5299,7 @@ index 110c68824024a110f10d1db584a506883d3f8414..808d2f6651f2f494ef165effff26847d
 -    assert!(out.stdout.is_empty(), "{}", text(&out));
 -    assert_eq!(
 -        String::from_utf8_lossy(&out.stderr).trim(),
--        "error: Sign in with a Microsoft account that owns Minecraft: Java Edition to download 26.3 from Mojang."
+-        "error: Sign in with a Microsoft account that owns Minecraft: Java Edition to download 26.4.1 from Mojang."
 -    );
 +    let out = launcher(&root, &["prepare", "--help"]).output().unwrap();
 +    assert!(out.status.success());
@@ -4984,10 +5332,10 @@ index 110c68824024a110f10d1db584a506883d3f8414..808d2f6651f2f494ef165effff26847d
  }
 '''
     r'''diff --git a/tests/test_cache_saves.py b/tests/test_cache_saves.py
-index e98e7ec79a0444c274926798404cf5225d924b97..6fd76ccce991efecfe622dc484ea4e973edd4318 100644
+index 0f028e27c3efc0c1879231d1a0df49965b8a69ea..cada7e7c43cf874082c02d412398744321215e77 100644
 --- a/tests/test_cache_saves.py
 +++ b/tests/test_cache_saves.py
-@@ -85,13 +85,10 @@ def step(job, step_id):
+@@ -88,13 +88,10 @@ def step(job, step_id):
  class CacheSaveTests(unittest.TestCase):
      # How each job that can build other code keeps its saves to main's own commit.
      CLASSIFIED = {
@@ -5001,7 +5349,7 @@ index e98e7ec79a0444c274926798404cf5225d924b97..6fd76ccce991efecfe622dc484ea4e97
          "parity-hosted.yml run",
          # Builds any `base`: saves only when that base is main's own commit of the run.
          "pack-bench.yml bench",
-@@ -116,24 +113,20 @@ class CacheSaveTests(unittest.TestCase):
+@@ -119,24 +116,20 @@ class CacheSaveTests(unittest.TestCase):
                          self.assertEqual(given["ref"], "${{ github.sha }}", f"{name} {job_name}")
          self.assertGreater(callers, 0)
          nightly = yaml.safe_load((WORKFLOWS / "nightly-build.yml").read_text())["jobs"]["build"]
@@ -5031,7 +5379,7 @@ index e98e7ec79a0444c274926798404cf5225d924b97..6fd76ccce991efecfe622dc484ea4e97
          self.gate = step(self.job, "gate")
 ~
      def test_the_cache_saves_only_on_the_gates_answer_decided_before_it(self):
-@@ -155,12 +148,11 @@ class PackBenchCacheTests(unittest.TestCase):
+@@ -158,12 +151,11 @@ class PackBenchCacheTests(unittest.TestCase):
          self.assertNotIn("FETCH_HEAD", bench["run"])
 ~
      def run_gate(self, repo, ref, sha, base, check=True):
@@ -5047,10 +5395,10 @@ index e98e7ec79a0444c274926798404cf5225d924b97..6fd76ccce991efecfe622dc484ea4e97
              return done.returncode, out.read_text()
 '''
     r'''diff --git a/tests/test_ci_runners.py b/tests/test_ci_runners.py
-index a0099d78814d949173189d91ffaad3dcf363159c..4428a13d8427538bf8df9c550dc1ae766264a2b3 100644
+index 60abbe15a36928765a35e5ecba9b538e4f4785ba..57b4bcdf8c5b28b4cd4f3feb3d842aa58a6a070a 100644
 --- a/tests/test_ci_runners.py
 +++ b/tests/test_ci_runners.py
-@@ -343,14 +343,12 @@ class HostedParityTests(unittest.TestCase):
+@@ -330,14 +330,12 @@ class HostedParityTests(unittest.TestCase):
          self.assertLess(self.names.index("Fetch the vanilla data"), checkout)
          self.assertLess(self.names.index("Unseal the restored caches"), checkout)
          # Sealing comes after the harnesses: on main only, whose code it is.
@@ -5067,6 +5415,19 @@ index a0099d78814d949173189d91ffaad3dcf363159c..4428a13d8427538bf8df9c550dc1ae76
          self.assertEqual(trusted["env"]["DEFAULT"], "${{ github.event.repository.default_branch }}")
          self.assertEqual(self.workflow["jobs"]["plan"]["outputs"]["trusted"], "${{ steps.trusted.outputs.sha }}")
          for name in self.SECRET_STEPS:
+@@ -1119,11 +1117,11 @@ class VerifyGateTests(unittest.TestCase):
+         self.assertEqual(caller["needs"], "verify-scope")
+         self.assertEqual(caller["if"], "(github.event_name == 'pull_request' || "
+                          "github.event_name == 'workflow_dispatch') && needs.verify-scope.outputs.android != 'false'")
+         self.assertEqual(caller["uses"], "./.github/workflows/android-arm64.yml")
+         self.assertEqual(caller["permissions"], {"contents": "read"})
+-        self.assertEqual(self.android_workflow[True], {"push": {"branches": ["main"]}, "workflow_call": None})
++        self.assertEqual(self.android_workflow[True], {"workflow_call": None})
+         self.assertEqual(self.android_workflow["permissions"], {"contents": "read"})
+         job = self.android_workflow["jobs"]["compile"]
+         self.assertEqual(job["runs-on"], "ubuntu-24.04")
+         checkout, _, toolchain, cache, check = job["steps"]
+         self.assertIs(checkout["with"]["persist-credentials"], False)
 '''
     r'''diff --git a/tests/test_claim_command.py b/tests/test_claim_command.py
 index 0094de448aa87d53fa43310b812851db0a37f5da..51bdb7aeb96048fc1767c2ca47562aaff5965f64 100644
@@ -5099,10 +5460,10 @@ index 0094de448aa87d53fa43310b812851db0a37f5da..51bdb7aeb96048fc1767c2ca47562aaf
      unittest.main()
 '''
     r'''diff --git a/tests/test_overlap_note.py b/tests/test_overlap_note.py
-index bfa789bc45cdc58376555cc84a8618508a881f7c..540be4257f0046c0e7cab0172f33a17d6227d5c8 100644
+index a815a1c9abd4eb825a66b626ce1f9ecc5f95447f..cf2e6f1d6d25b3aa2e4ce01bf4f8828ec476fff4 100644
 --- a/tests/test_overlap_note.py
 +++ b/tests/test_overlap_note.py
-@@ -214,19 +214,12 @@ class PresentTests(unittest.TestCase):
+@@ -213,19 +213,12 @@ class PresentTests(unittest.TestCase):
                                     env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})
              self.assertNotEqual(check.returncode, 0)
 ~
@@ -5126,10 +5487,10 @@ index bfa789bc45cdc58376555cc84a8618508a881f7c..540be4257f0046c0e7cab0172f33a17d
 ~
 '''
     r'''diff --git a/tests/test_pr_labels.py b/tests/test_pr_labels.py
-index 083a3291e454ada5d009e6dbb5e59c7e1f23399e..cbf27d936876d0e5c97597f1c0de6083ff121ab5 100644
+index 2e536018a3a733fbd1e0d1fcb32a51a3e228478a..86fd115596d80caaa796f1da7836c3ec8b1496d9 100644
 --- a/tests/test_pr_labels.py
 +++ b/tests/test_pr_labels.py
-@@ -235,24 +235,11 @@ class SizeTests(unittest.TestCase):
+@@ -236,24 +236,11 @@ class SizeTests(unittest.TestCase):
          pl.backfill(api, apply=True)
          self.assertEqual(api.calls, [("remove", 1, "size: XL"), ("add", 1, ["size: XS"])])
 ~
@@ -5158,7 +5519,7 @@ index 083a3291e454ada5d009e6dbb5e59c7e1f23399e..cbf27d936876d0e5c97597f1c0de6083
      unittest.main()
 '''
     r'''diff --git a/tests/test_release_train.py b/tests/test_release_train.py
-index 48684d180a76787b9f9fe0220c984e75797745ee..1b54ff39d3f7181ed3a72827b7eb1b0c35960171 100644
+index 627b492345b738fd640092b39535164d42c55960..fef5a9efd48377136bcd418337c513190884d2b7 100644
 --- a/tests/test_release_train.py
 +++ b/tests/test_release_train.py
 @@ -256,62 +256,10 @@ class ReleaseTrainTests(unittest.TestCase):
@@ -5226,7 +5587,7 @@ index 48684d180a76787b9f9fe0220c984e75797745ee..1b54ff39d3f7181ed3a72827b7eb1b0c
          self.assertTrue(train.player_facing("xtask/src/main.rs", "game"))
 '''
     r'''diff --git a/tests/test_runner_watch.py b/tests/test_runner_watch.py
-index c9fd4ff438b93cd7eaa7465b6b32dc5df6df8f50..17df8854ca8755a62b3009bb4e09047e0c98c7a0 100644
+index aac6ad8632cdf68f87c816b2efe8ce2a57dea58b..6c7fee2e96f327ba2ca4b9ed6b8a18998b41de1f 100644
 --- a/tests/test_runner_watch.py
 +++ b/tests/test_runner_watch.py
 @@ -1,7 +1,8 @@
@@ -5250,7 +5611,7 @@ index c9fd4ff438b93cd7eaa7465b6b32dc5df6df8f50..17df8854ca8755a62b3009bb4e09047e
  def job(labels, hours_ago, status="queued", name="j"):
      created = (NOW - dt.timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
      return {"name": name, "labels": labels, "status": status, "created_at": created, "html_url": f"https://x/{name}"}
-@@ -35,23 +37,24 @@ class WaitingJobs(unittest.TestCase):
+@@ -43,23 +45,24 @@ class WaitingJobs(unittest.TestCase):
 ~
 ~
  class Plan(unittest.TestCase):
@@ -5280,7 +5641,7 @@ index c9fd4ff438b93cd7eaa7465b6b32dc5df6df8f50..17df8854ca8755a62b3009bb4e09047e
  class AllJobs(unittest.TestCase):
      def test_reads_every_page_of_runs_and_jobs(self):
          calls = []
-@@ -72,7 +75,45 @@ class AllJobs(unittest.TestCase):
+@@ -80,7 +83,45 @@ class AllJobs(unittest.TestCase):
          with mock.patch.object(rw, "gh", fake_gh):
              self.assertEqual([job["id"] for job in rw.all_jobs("o/r", "2026-11-15")], [11, 12, 21, 31])
          self.assertTrue(all("--paginate" in call for call in calls))
@@ -5398,7 +5759,7 @@ index cf6addc55b606d24a292f20faf648af46614fda9..1f047e6cfdcd103fb48259177107c43f
      "launcher/src/tailscale.rs login.tailscale.com",
 '''
     r'''diff --git a/tools/ci/runner_watch.py b/tools/ci/runner_watch.py
-index a0d3cfe5e791470437841e3c5862fb6ad37c9475..8017b4a51c5f80fcb0646a6d900a4ba69dcbacd4 100644
+index da00517837847395d911ac81b5d7663abc90f02f..111da28ca2bb9dd001550c654d75dad962eed457 100644
 --- a/tools/ci/runner_watch.py
 +++ b/tools/ci/runner_watch.py
 @@ -15,17 +15,17 @@ runs on GitHub's own runners even when every self-hosted one is gone.
@@ -5420,7 +5781,7 @@ index a0d3cfe5e791470437841e3c5862fb6ad37c9475..8017b4a51c5f80fcb0646a6d900a4ba6
  # labels; the first of these it asks for names it.
  EFFECTS = [
      ("horizon-light", "Small jobs (triage and claim commands, pull request labels, overlap notes, the Mojang "
-@@ -77,11 +77,11 @@ def pool(labels):
+@@ -79,11 +79,11 @@ def pool(labels):
      """The runner pool a job waits for: the first EFFECTS label it asks for, else its labels joined."""
      return next((label for label, _, _ in EFFECTS if label in labels),
                  ", ".join(label for label in labels if label != "self-hosted"))
@@ -5433,7 +5794,7 @@ index a0d3cfe5e791470437841e3c5862fb6ad37c9475..8017b4a51c5f80fcb0646a6d900a4ba6
          pools.setdefault(pool(job["labels"]), []).append(job)
      lines = [f"🤖 Agent: written by `tools/ci/runner_watch.py` (runner-watch workflow), updated every 30 minutes; "
               f"last {now:%Y-%m-%d %H:%M} UTC.", "",
-@@ -93,19 +93,20 @@ def body(waiting, now):
+@@ -95,19 +95,20 @@ def body(waiting, now):
          lines.append(f"| `{name}` | {len(jobs)} | {oldest['waited_h']:.0f} h | [{oldest['name']}]({oldest['url']}) |")
      lines += ["", "**What stops, and what to do:**", ""]
      for label, effect, action in EFFECTS:
@@ -5457,7 +5818,7 @@ index a0d3cfe5e791470437841e3c5862fb6ad37c9475..8017b4a51c5f80fcb0646a6d900a4ba6
      return None, ""
 ~
 ~
-@@ -133,19 +134,24 @@ def open_issue(repo):
+@@ -135,19 +136,24 @@ def open_issue(repo):
      return next((issue["number"] for issue in listed if issue["title"] == TITLE), None)
 ~
 ~

@@ -207,8 +207,6 @@ impl Launcher {
                     .items_start()
                     .gap(px(16.))
                     .py(px(10.))
-                    .border_b_1()
-                    .border_color(t.rule)
                     .child(
                         div()
                             .flex()
@@ -253,8 +251,6 @@ impl Launcher {
                 div()
                     .flex()
                     .flex_col()
-                    .border_t_1()
-                    .border_color(t.rule)
                     .children(rows),
             )
             .child(text(theme::CAPTION).text_color(t.muted).child(tr(telemetry::NEVER)))
@@ -305,8 +301,6 @@ impl Launcher {
             .max_w(px(680.))
             .max_h_full()
             .bg(t.page)
-            .border_1()
-            .border_color(t.rule)
             .child(self.collection.body_scroll.wrap(body, &t))
             .child(answers);
         div()

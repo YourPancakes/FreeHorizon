@@ -33,6 +33,7 @@ launcher/src/heads.rs
 launcher/src/home.rs
 launcher/src/i18n.rs
 launcher/src/i18n/tests.rs
+launcher/src/launcher_play.rs
 launcher/src/launcher_render.rs
 launcher/src/launcher_setup.rs
 launcher/src/location_page.rs
@@ -74,3 +75,6 @@ tests/test_claim_command.py
 tests/test_overlap_note.py
 tests/test_pr_labels.py
 tests/test_triage_command.py
+launcher/src/backend/messages.rs
+launcher/src/blocks_versions.rs
+launcher/src/launcher_messages.rs

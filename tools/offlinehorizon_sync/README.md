@@ -31,3 +31,10 @@ Run the synchronization regression tests:
 ```sh
 python3 -m unittest discover -s tools/offlinehorizon_sync/tests -p 'test_*.py' -q
 ```
+
+For official Horizon, the importer checks commits in first-parent order on
+main, down to the published Nightly. Both verify and the launcher job must
+succeed on the same revision as a full parity-hosted.yml verdict. The
+reviewed tools/parity_gate.py validates the jobs, attempt, harness list
+and verdict artifact. Run from the full checkout with GitHub Actions read
+access. A scheduled parity-main run is insufficient.

@@ -124,8 +124,6 @@ impl Launcher {
             .py(px(14.))
             .px(px(16.))
             .bg(t.panel)
-            .border_2()
-            .border_color(t.outline)
             .children(blocks::edges(t.bevel, t.lip, theme::BEVEL))
             .child(
                 div()
@@ -187,6 +185,28 @@ impl Launcher {
         })
     }
 
+    pub(super) fn fork_downloads(&self) -> Div {
+        let t = self.theme;
+        let releases = format!("https://github.com/{}/releases", backend::LAUNCHER_REPO);
+        let mut bar = div().flex().flex_wrap().items_center().gap(px(8.));
+        for tag in self.fork_versions.iter().take(4) {
+            let url = format!("{releases}/tag/{tag}");
+            bar = bar.child(
+                button(
+                    format!("fork-{tag}"),
+                    format!("FreeHorizon {tag}"),
+                    Kind::Secondary,
+                    &t,
+                )
+                .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&url)),
+            );
+        }
+        bar.child(
+            button("fork-releases", "FreeHorizon / GitHub", Kind::Secondary, &t)
+                .on_click(move |_: &ClickEvent, _, cx| cx.open_url(&releases)),
+        )
+    }
+
     pub(crate) fn versions_page(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let header = page_header(
@@ -240,6 +260,7 @@ impl Launcher {
             .flex_col()
             .gap(px(32.))
             .child(header)
+            .child(self.fork_downloads())
             .child(
                 div()
                     .flex()
@@ -512,8 +533,7 @@ impl Launcher {
                         .gap(px(12.))
                         .p(px(18.))
                         .bg(t.panel)
-                        .border_2()
-                        .border_color(if *outdated { t.danger } else { t.outline })
+                        .when(*outdated, |d| d.border_2().border_color(t.danger))
                         .children(blocks::edges(t.bevel, t.lip, theme::BEVEL))
                         .child(head)
                         .children(banner)
@@ -640,7 +660,7 @@ impl Launcher {
             } else if installed {
                 self.version_actions(&tag, cx).into_any_element()
             } else if release.asset.is_none() {
-                let (line, download) = horizon_launcher::refusals::no_build_card();
+                let (line, download) = horizon_launcher::refusals::no_build_card(release.withdrawn);
                 let line = text(theme::CAPTION).text_color(t.muted).child(line);
                 match download {
                     Some(url) => line
@@ -685,8 +705,7 @@ impl Launcher {
             .py(px(14.))
             .px(px(16.))
             .bg(t.panel)
-            .border_2()
-            .border_color(if outdated { t.danger } else { t.outline })
+            .when(outdated, |d| d.border_2().border_color(t.danger))
             .children(blocks::edges(t.bevel, t.lip, theme::BEVEL))
             .child(hover_layer(&id, t.raised, 0., 0.))
             .child(
@@ -786,6 +805,7 @@ mod tests {
             date: "2026-12-15".into(),
             time: String::new(),
             asset: None,
+            withdrawn: false,
             prerelease: false,
             nightly: nightly.then(|| "nightly".into()),
             minecraft: Some("26.4".into()),

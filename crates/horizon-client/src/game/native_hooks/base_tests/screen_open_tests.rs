@@ -374,6 +374,67 @@ fn a_new_screen_fires_opening_then_closing_of_the_old_one() {
     });
 }
 
+/// Horizon's own screens and a container that shrank close through the hooks too, once each.
+#[test]
+#[ignore = "daily"]
+fn horizon_screens_and_a_shrunken_container_fire_closing() {
+    run(|game, log, answer| {
+        let wheel = &crate::game::cosmetics::emote_wheel::WHEEL;
+        game.open_hud_editor(false);
+        take(log);
+        game.close_hud_editor();
+        game.observe_screen();
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(
+            take(log),
+            ["opening hud_editor->playing", "closing hud_editor"]
+        );
+
+        game.set_screen(Screen::Options);
+        take(log);
+        game.open_hud_editor(true);
+        assert_eq!(
+            take(log),
+            ["opening options->hud_editor", "closing options"]
+        );
+        game.close_hud_editor();
+        assert_eq!(game.screen, Screen::Options);
+        assert_eq!(
+            take(log),
+            ["opening hud_editor->options", "closing hud_editor"]
+        );
+        game.set_screen(Screen::Playing);
+
+        game.open_overlay_screen(wheel);
+        let id = Screen::Overlay("emote_wheel").id();
+        take(log);
+        *answer.lock().unwrap() = Some(ScreenOpening::Cancel);
+        game.close_overlay();
+        assert_eq!(game.screen, Screen::Overlay("emote_wheel"));
+        *answer.lock().unwrap() = None;
+        take(log);
+        game.close_overlay();
+        game.observe_screen();
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(
+            take(log),
+            [format!("opening {id}->playing"), format!("closing {id}")]
+        );
+
+        game.set_screen(Screen::Inventory);
+        take(log);
+        let key = (3, 64, 2);
+        game.container = Some(key);
+        game.open_container_slots = Some((key, 54));
+        game.tick_container_reach();
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(
+            take(log),
+            ["opening inventory->playing", "closing inventory"]
+        );
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn cancelling_opening_keeps_the_current_screen() {
@@ -461,7 +522,7 @@ fn replaced_screen_records_the_stock_screen_and_inherits_its_pause() {
         // no stock identity.
         game.set_screen(Screen::Playing);
         *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
-        assert!(!game.mod_screen_open("other"));
+        assert!(!game.open_mod_screen("other"));
         assert_eq!(game.screen, Screen::Mod);
         assert_eq!(game.mod_screen(), Some("screens"));
         assert_eq!(game.replaced_screen(), None);
@@ -552,6 +613,161 @@ fn disabling_mod_screen_replacement_falls_back_to_the_stock_screen() {
         );
         game.set_screen(Screen::Options);
         assert_eq!(game.screen, Screen::Options);
+        assert_eq!(game.mod_screen(), None);
+        assert_eq!(game.replaced_screen(), None);
+    });
+}
+
+/// A title mode is coverable: the mod screen records the covered mode's id,
+/// the title stays in that mode underneath, and closing returns to the stock
+/// mode even while the answer still says `ModScreen`.
+#[test]
+#[ignore = "daily"]
+fn title_main_page_replacement_records_title_and_close_returns_to_stock() {
+    use horizon_client::title::Mode;
+    run(|game, _log, answer| {
+        let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
+        game.title = Some(game.new_title(saves));
+        game.settle_title_mode();
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.title.as_mut().unwrap().set_mode(Mode::Select {
+            worlds: Vec::new(),
+            selected: None,
+        });
+        game.settle_title_mode();
+        assert_eq!(game.screen, Screen::Mod);
+        assert_eq!(game.mod_screen(), Some("screens"));
+        assert_eq!(
+            game.replaced_screen(),
+            Some(mod_api::ScreenIdentity {
+                id: "title".into(),
+                menu: None,
+            })
+        );
+        assert!(matches!(game.title.as_ref().unwrap().mode, Mode::Main));
+        // The answer still says `ModScreen`: closing must not cover again.
+        game.close_mod_screen();
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(game.mod_screen(), None);
+        assert_eq!(game.replaced_screen(), None);
+        assert!(matches!(game.title.as_ref().unwrap().mode, Mode::Main));
+    });
+}
+
+/// Protected title modes are never covered: onboarding falls back to the
+/// screen asked for and preempts an up replacement.
+#[test]
+#[ignore = "daily"]
+fn protected_title_modes_fall_back_and_preempt_the_replacement() {
+    use horizon_client::title::Mode;
+    run(|game, _log, answer| {
+        let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
+        game.title = Some(game.new_title(saves));
+        game.settle_title_mode();
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.title.as_mut().unwrap().set_mode(Mode::Select {
+            worlds: Vec::new(),
+            selected: None,
+        });
+        game.settle_title_mode();
+        assert_eq!(game.screen, Screen::Mod);
+        game.title
+            .as_mut()
+            .unwrap()
+            .set_mode(Mode::Onboarding(horizon_client::title::Onboarding::new()));
+        game.settle_title_mode();
+        assert!(matches!(
+            game.title.as_ref().unwrap().mode,
+            Mode::Onboarding(_)
+        ));
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(game.mod_screen(), None);
+        assert_eq!(game.replaced_screen(), None);
+    });
+}
+
+/// The replacement option also governs covering a title mode.
+#[test]
+#[ignore = "daily"]
+fn disabling_replacement_also_governs_the_title_main_page() {
+    use horizon_client::title::Mode;
+    run(|game, _log, answer| {
+        let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
+        game.title = Some(game.new_title(saves));
+        game.settle_title_mode();
+        game.settings.file.set(
+            "horizonAllowModScreenReplacement",
+            horizon_client::options_file::V::Bool(false),
+        );
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.title.as_mut().unwrap().set_mode(Mode::Select {
+            worlds: Vec::new(),
+            selected: None,
+        });
+        game.settle_title_mode();
+        assert_eq!(game.screen, Screen::Playing);
+        assert!(matches!(
+            game.title.as_ref().unwrap().mode,
+            Mode::Select { .. }
+        ));
+        game.title.as_mut().unwrap().set_mode(Mode::Main);
+        game.settle_title_mode();
+        assert_eq!(game.screen, Screen::Playing);
+        assert!(matches!(game.title.as_ref().unwrap().mode, Mode::Main));
+        assert_eq!(game.mod_screen(), None);
+        assert_eq!(game.replaced_screen(), None);
+    });
+}
+
+/// Showing the title with a `ModScreen` answer opens the replacement, and
+/// hiding it takes the replacement down with the title.
+#[test]
+#[ignore = "daily"]
+fn showing_the_title_can_open_the_replacement() {
+    run(|game, log, answer| {
+        let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
+        game.title = None;
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.show_title(game.new_title(saves));
+        assert_eq!(game.screen, Screen::Mod);
+        assert_eq!(
+            game.replaced_screen(),
+            Some(mod_api::ScreenIdentity {
+                id: "title".into(),
+                menu: None,
+            })
+        );
+        *answer.lock().unwrap() = None;
+        take(log);
+        game.hide_title();
+        // The replacement is the screen closing, so it reports as `mod`,
+        // not as the stock `title` underneath it.
+        assert_eq!(take(log), ["opening mod->playing", "closing mod"]);
+        assert!(game.title.is_none());
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(game.mod_screen(), None);
+        assert_eq!(game.replaced_screen(), None);
+
+        // The option governs showing too, and a protected mode shows stock.
+        let saves = std::env::temp_dir().join("horizon-title-gate-test-no-saves");
+        game.settings.file.set(
+            "horizonAllowModScreenReplacement",
+            horizon_client::options_file::V::Bool(false),
+        );
+        *answer.lock().unwrap() = Some(ScreenOpening::ModScreen);
+        game.show_title(game.new_title(saves.clone()));
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(game.mod_screen(), None);
+        game.settings.file.set(
+            "horizonAllowModScreenReplacement",
+            horizon_client::options_file::V::Bool(true),
+        );
+        game.title = None;
+        let mut title = game.new_title(saves);
+        title.mode =
+            horizon_client::title::Mode::Onboarding(horizon_client::title::Onboarding::new());
+        game.show_title(title);
+        assert_eq!(game.screen, Screen::Playing);
         assert_eq!(game.mod_screen(), None);
         assert_eq!(game.replaced_screen(), None);
     });
@@ -754,11 +970,7 @@ fn an_overlay_fires_init_pre_before_init_post() {
         game.open_sign_editor((0, 64, 0), true);
         assert_eq!(
             take(&log),
-            [
-                "opening sign_editor",
-                "pre sign_editor",
-                "post sign_editor"
-            ]
+            ["opening sign_editor", "pre sign_editor", "post sign_editor"]
         );
     });
 }
@@ -1289,10 +1501,8 @@ fn connect_logged_in(game: &mut Game<'_>) -> horizon_protocol::connection::ConnR
         spawn: play::SpawnInfo {
             dimension_type: 0,
             dimension: "minecraft:overworld".into(),
-            seed: 1,
             game_type: 0,
             previous_game_type: None,
-            debug: false,
             flat: false,
             last_death: None,
             portal_cooldown: 0,
@@ -1311,6 +1521,8 @@ fn connect_logged_in(game: &mut Game<'_>) -> horizon_protocol::connection::ConnR
         relatives: 0,
     }))
     .unwrap();
+    // The world is in: the loading screen, which no mod screen opens over, is gone.
+    game.remote.as_mut().unwrap().level_load.finish();
     drain_sent(&mut reader);
     reader
 }
@@ -1795,12 +2007,13 @@ fn title_and_pause_init_post_list_and_remove_own_controls() {
         game.run_screen_init_post(&pause_view);
         let pause_children = seen.lock().unwrap()[0].1.clone();
         assert_eq!(pause_children[0].id, "back-to-game");
+        // 26.4 puts the friends and other players icons first.
         assert_eq!(
             pause_children[3..7]
                 .iter()
                 .map(|c| c.id.as_str())
                 .collect::<Vec<_>>(),
-            ["report-bugs", "feedback", "friends", "player-reporting"]
+            ["friends", "player-reporting", "report-bugs", "feedback"]
         );
         assert!(pause_children.iter().any(|c| c.id == "options"));
         assert!(game.screen_state.removed_children.contains("options"));

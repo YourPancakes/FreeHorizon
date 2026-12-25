@@ -60,6 +60,9 @@ struct Scenario {
     block_changes: Vec<(i32, [i32; 3], String)>,
     player: Option<[f64; 3]>,
     creative: bool,
+    /// `Entity.isInvulnerableToPiercingWeapon` of the player (its permanent
+    /// flag or its window), apart from the abilities `creative` names.
+    piercing_invulnerable: bool,
     /// The tick from which the player faces another yaw.
     turn: Option<(i32, f32)>,
     /// The player rides a boat that moves this far each tick (x, z).
@@ -137,6 +140,8 @@ fn parse(text: &str) -> Vec<Scenario> {
                 for opt in &f[4..] {
                     if *opt == "creative" {
                         s.creative = true;
+                    } else if *opt == "invulnerable" || *opt == "invulnerabletime" {
+                        s.piercing_invulnerable = true;
                     } else if let Some(t) = opt.strip_prefix("turn=") {
                         let (tick, yaw) = t.split_once(',').unwrap();
                         s.turn = Some((tick.parse().unwrap(), yaw.parse().unwrap()));
@@ -722,12 +727,6 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
     }
 }
 
-/// The armadillo scenarios run NoAI, so its brain never ticks: the default
-/// activity stays and no memory is ever set, which is what the oracle prints.
-fn armadillo_brain(m: &Mob) -> Option<(String, String)> {
-    (m.species() == Species::Armadillo && m.no_ai).then(|| ("core|idle".to_string(), String::new()))
-}
-
 /// `player_down`: the scenario's player is no valid target (creative, or
 /// killed this tick).
 fn print(out: &mut String, t: i32, i: usize, m: &Mob, player_down: bool, now: i64) {
@@ -835,8 +834,8 @@ fn print(out: &mut String, t: i32, i: usize, m: &Mob, player_down: bool, now: i6
     let brain = horizon_client::mobs::villager_brain::describe(m)
         .or_else(|| horizon_client::mobs::warden_brain::describe(m))
         .or_else(|| horizon_client::mobs::monster_brain::describe(m))
-        .or_else(|| horizon_client::mobs::animal_brain::describe(m))
-        .or_else(|| armadillo_brain(m));
+        .or_else(|| horizon_client::mobs::armadillo::describe(m))
+        .or_else(|| horizon_client::mobs::animal_brain::describe(m));
     if let Some((acts, mem)) = brain {
         let _ = write!(out, "\tact {acts}\tmem {mem}");
     }
@@ -1096,9 +1095,9 @@ pub fn main() -> horizon_client::Result<()> {
             hearts.push((at, CreakingHeart::default()));
         }
         let mut created = 0_i64;
-        let keys: Vec<(i32, i32)> = world.chunks.keys().copied().collect();
-        let lit: Vec<((i32, i32), Chunk)> = keys
-            .iter()
+        let lit: Vec<((i32, i32), Chunk)> = world
+            .chunks
+            .keys()
             .map(|&(x, z)| {
                 let region: [[Option<&Chunk>; 3]; 3] = std::array::from_fn(|dz| {
                     std::array::from_fn(|dx| {
@@ -1147,6 +1146,8 @@ pub fn main() -> horizon_client::Result<()> {
                         m.rider = Some(horizon_client::mobs::equine::Rider::default());
                     }
                     "noai" => m.no_ai = true,
+                    "invulnerable" => m.invulnerable_flag = true,
+                    "invulnerabletime" => m.invulnerable_time = 100_000,
                     "agelocked" => m.extra.age_locked = true,
                     // Warden.finalizeSpawn's own part.
                     "digcooldown" | "emerge" => horizon_client::mobs::warden::finalize(
@@ -1263,8 +1264,8 @@ pub fn main() -> horizon_client::Result<()> {
                 eye: [p[0], p[1] + f64::from(1.62_f32), p[2]],
                 alive: true,
                 health: 20.0,
-                invulnerable: false,
-                entity_invulnerable: false,
+                invulnerable: s.piercing_invulnerable,
+                entity_invulnerable: s.piercing_invulnerable,
                 creative: s.creative,
                 sneaking: false,
                 swimming: false,
@@ -1345,7 +1346,7 @@ pub fn main() -> horizon_client::Result<()> {
                     nearest_player: player.as_ref().filter(|p| !p.spectator).map(|p| p.position),
                     others: $snapshot,
                     live_mobs: None,
-                    dragon: None,
+                    dragons: Vec::new(),
                     armor_stands: &[],
                     leash_boats: &[],
                     who_lookup: None,
@@ -1357,6 +1358,7 @@ pub fn main() -> horizon_client::Result<()> {
                     village: None,
                     species_slots: None,
                     others_solid: None,
+                    solid_entities: &[],
                     daylight: (world.day_time.rem_euclid(24000)) < 12000,
                     monsters_burn: !(12542..23460).contains(&world.day_time.rem_euclid(24000)),
                     entity_tags: None,
@@ -1387,6 +1389,7 @@ pub fn main() -> horizon_client::Result<()> {
                     asks_baby_spawn: false,
                     asks_is_ladder: false,
                     border: None,
+                    compact_tickets: None,
                     section_writer: None,
                 }
             };
@@ -1605,6 +1608,7 @@ pub fn main() -> horizon_client::Result<()> {
                             target,
                             amount,
                             source,
+                            ..
                         } => (Some((target, amount, source)), false),
                         // IronGolem.doHurtTarget: thrown up only if the hit landed.
                         MobEvent::IronGolemHit {

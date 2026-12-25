@@ -703,9 +703,12 @@ class UpstreamCITests(unittest.TestCase):
 
     def test_parity_missing_or_wrong_commit_blocks_import(self):
         self.parity_runs = []
+        hosted = mock.patch.object(sync, "_hosted_ready", return_value=(False, "parity-hosted.yml: no verdict"))
+        hosted.start()
+        self.addCleanup(hosted.stop)
         approved, reason = self.ready()
         self.assertFalse(approved)
-        self.assertIn("parity-main.yml", reason)
+        self.assertIn("parity-hosted.yml", reason)
         self.parity_runs = [{
             "id": 202, "head_sha": "b" * 40, "head_branch": "main",
             "event": "push", "status": "completed", "conclusion": "success",
@@ -750,7 +753,7 @@ class UpstreamCITests(unittest.TestCase):
             with self.assertRaises(sync.SyncError):
                 sync.upstream_ci_ready(self.sha, "")
 
-    def test_a_gone_upstream_repository_does_not_block_forever(self):
+    def test_a_gone_upstream_repository_cannot_prove_green(self):
         def gone(path, token):
             if path == f"repos/{sync.upstream_repo()}":
                 raise sync.SyncError("Upstream CI status unavailable (GitHub HTTP 404)")
@@ -758,7 +761,7 @@ class UpstreamCITests(unittest.TestCase):
 
         with mock.patch.object(sync, "github_api", side_effect=gone):
             approved, reason = sync.upstream_ci_ready(self.sha, "")
-        self.assertTrue(approved, reason)
+        self.assertFalse(approved, reason)
         self.assertIn("HTTP 404", reason)
 
     def test_a_rate_limited_api_still_fails_closed(self):
@@ -767,6 +770,27 @@ class UpstreamCITests(unittest.TestCase):
                                                           "(GitHub HTTP 429)")):
             with self.assertRaises(sync.SyncError):
                 sync.upstream_ci_ready(self.sha, "")
+
+
+class HostedHistoryTests(unittest.TestCase):
+    def test_selects_first_passing_commit_in_main_order(self):
+        newest, green = "d" * 40, "a" * 40
+        with (mock.patch.object(sync, "_hosted_history", return_value=[newest, green]),
+              mock.patch.object(sync, "upstream_ci_ready", side_effect=[(False, "failed"), (True, "passed")])):
+            self.assertEqual(sync.latest_green_upstream_sha(""), (green, "passed"))
+
+    def test_no_full_run_never_selects_main_head(self):
+        with mock.patch.object(sync, "_hosted_history", return_value=[]):
+            self.assertIsNone(sync.latest_green_upstream_sha("")[0])
+
+    def test_no_verdict_cannot_pass_even_when_ci_is_disabled(self):
+        gate = mock.Mock()
+        gate.hosted.return_value = ("no verdict", None)
+        with (mock.patch.object(sync, "_hosted_gate", return_value=gate),
+              mock.patch.dict(os.environ, {"UPSTREAM_CI_GATE": "off"})):
+            ok, reason = sync._hosted_ready("a" * 40, sync.upstream_repo(), "")
+            self.assertFalse(ok)
+            self.assertIn("no verdict", reason)
 
 
 class GreenHistoryTests(unittest.TestCase):
@@ -793,7 +817,7 @@ class GreenHistoryTests(unittest.TestCase):
                                 side_effect=lambda sha, token: (
                                     (True, "all green") if sha == self.commits[1]
                                     else (False, "checks failed"))) as checked):
-            chosen, why = sync.latest_green_upstream_sha("")
+            chosen, why = sync._legacy_history(sync.upstream_repo(), "", 5, None)
         self.assertEqual(chosen, self.commits[1])
         self.assertEqual(why, "all green")
         self.assertEqual(checked.call_args_list[0].args[0], self.commits[1])
@@ -807,14 +831,14 @@ class GreenHistoryTests(unittest.TestCase):
             return (sha == self.commits[0], "approved" if sha == self.commits[0] else "red checks")
         with (mock.patch.object(sync, "github_api", return_value={"workflow_runs": self.runs}),
               mock.patch.object(sync, "upstream_ci_ready", side_effect=approved)):
-            chosen, _ = sync.latest_green_upstream_sha("")
+            chosen, _ = sync._legacy_history(sync.upstream_repo(), "", 5, None)
         self.assertEqual(chosen, self.commits[0])
 
     def test_no_fully_green_commit_waits_without_guessing(self):
         with (mock.patch.object(sync, "github_api", return_value={"workflow_runs": self.runs}),
               mock.patch.object(sync, "upstream_ci_ready",
                                 return_value=(False, "failed"))):
-            chosen, why = sync.latest_green_upstream_sha("")
+            chosen, why = sync._legacy_history(sync.upstream_repo(), "", 5, None)
         self.assertIsNone(chosen)
         self.assertIn("No fully green", why)
 
@@ -824,7 +848,7 @@ class GreenHistoryTests(unittest.TestCase):
         with (mock.patch.object(sync, "github_api", return_value={"workflow_runs": self.runs}),
               mock.patch.object(sync, "upstream_ci_ready",
                                 side_effect=lambda sha, token: (True, "green"))):
-            chosen, _ = sync.latest_green_upstream_sha("")
+            chosen, _ = sync._legacy_history(sync.upstream_repo(), "", 5, None)
         self.assertEqual(chosen, self.commits[1])
 
     def test_ancestry_accepts_forward_only(self):
@@ -840,7 +864,7 @@ class GreenHistoryTests(unittest.TestCase):
         with mock.patch.object(sync, "github_api",
                                side_effect=sync.SyncError("GitHub HTTP 403")):
             with self.assertRaises(sync.SyncError):
-                sync.latest_green_upstream_sha("")
+                sync._legacy_history(sync.upstream_repo(), "", 5, None)
 
 
 class GitSynchronizationTests(unittest.TestCase):

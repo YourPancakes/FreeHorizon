@@ -274,8 +274,6 @@ impl Launcher {
             .right_0()
             .w(px(280.))
             .p(px(6.))
-            .border_2()
-            .border_color(t.outline)
             .bg(t.surface)
             .flex()
             .flex_col()
@@ -315,6 +313,7 @@ impl Launcher {
                             .child(self.profile_heads.draw(
                                 Some(who_pick.as_str()),
                                 24.,
+                                0.,
                                 self.scale,
                                 &t,
                             ))

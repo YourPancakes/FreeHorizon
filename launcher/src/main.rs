@@ -14,6 +14,7 @@ mod launcher_render;
 mod launcher_setup;
 mod widgets;
 pub(crate) use widgets::*;
+mod a11y;
 mod agents_page;
 mod blocks;
 mod build_mode;
@@ -51,6 +52,7 @@ mod glass_toast;
 mod glass_ui;
 mod glass_versions;
 mod glide;
+mod held_update_dialog;
 mod home;
 mod home_tabs;
 mod import_page;
@@ -98,6 +100,8 @@ mod shortcut_page;
 mod specimen;
 mod sticky;
 mod switch_page;
+#[cfg(test)]
+mod test_lock;
 mod theme;
 mod themes_page;
 mod titlebar;
@@ -107,6 +111,7 @@ mod while_playing;
 mod window_root;
 mod worlds_page;
 
+use glass_ui::CutStraight as _;
 use gpui::{
     actions, div, ease_out_quint, prelude::*, px, relative, size, Animation, AnimationExt,
     AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, Hsla,
@@ -275,6 +280,8 @@ struct Launcher {
     /// How many times the page changed, for the page transition.
     switches: usize,
     content_scroll: Scrollbar,
+    /// The page's elastic edge past its top and end (`glide::Rubber`).
+    rubber: glide::Rubber,
     /// The instance sheet's body.
     sheet_scroll: Scrollbar,
     /// The top bar's page tabs, including their horizontal overflow controls.
@@ -333,6 +340,7 @@ struct Launcher {
     /// The install bar's previous and current fraction, so it moves rather than jumps.
     bar: (f32, f32),
     releases: Load<Vec<Release>>,
+    fork_versions: Vec<String>,
     /// "Horizon's update list is N days old", when the releases list is (`dist::stale_notice`).
     stale_list: Option<String>,
     installed: Vec<String>,
@@ -371,7 +379,9 @@ struct Launcher {
     storage_revoke_error: Option<String>,
     /// The build asked for (its base and back-up choice) while the permission question is open:
     /// Allow resumes it, not a plain build.
-    native_consent_build: Option<(Option<String>, bool)>,
+    native_consent_build: Option<(Option<String>, native_mods::BackUp)>,
+    /// The native update whose mods change with it: builds of its instance on its base use them.
+    native_along: Option<native_build::Along>,
     disk_for: Vec<String>,
     install_error: Option<(String, String)>,
     /// Import a game build (`build_import`, on the Versions page): whether one is being copied in,
@@ -391,6 +401,8 @@ struct Launcher {
     build_import_focus: FocusHandle,
     build_import_cancel_focus: FocusHandle,
     build_import_trust_focus: FocusHandle,
+    /// Instances held back from a newer build their mods don't load on (`held_update_dialog`).
+    held: held_update_dialog::Held,
     /// Native mods (`native_mods`, on the Mods page): the build's step while it runs, why it
     /// failed, and the warning before a build while it is open, with the mods it names.
     native_step: Option<String>,
@@ -413,6 +425,8 @@ struct Launcher {
     /// The mods that stopped the last build (`native_mods::Failed::Mods`): their rows say Failed,
     /// the others keep their own state.
     native_failed_mods: Vec<String>,
+    /// The unreadable mods a build was refused for, with their files: the card removes them.
+    native_unreadable: Vec<(String, std::path::PathBuf)>,
     /// Mods the last build would have switched off that worlds were saved with: the choice
     /// between staying and backing those worlds up first, shown with `native_error`.
     native_worlds: Option<native_mods::AtStake>,
@@ -424,11 +438,11 @@ struct Launcher {
     /// The last build asked for (its instance id, its base when one was given or resolved,
     /// and its back-up choice): Install for missing build tools resumes that build, not
     /// the instance and version now selected.
-    native_failed_request: Option<(String, Option<String>, bool)>,
+    native_failed_request: Option<(String, Option<String>, native_mods::BackUp)>,
     /// The build-tools installation under way (`install_tools_button`): the build it resumes
     /// when it ends. A build started meanwhile clears it, so its end then applies nothing
     /// over that build.
-    native_tools_install: Option<(String, Option<String>, bool)>,
+    native_tools_install: Option<(String, Option<String>, native_mods::BackUp)>,
     /// The native mods the build under way (or the last one) was given (`native_build.rs`).
     native_built_mods: Vec<String>,
     /// Where truncating texts were laid out, for their full-text hover labels (`glass_ui::cut`).
@@ -530,6 +544,8 @@ struct Launcher {
     /// The window's own focus, so Tab reaches the controls when nothing else has the keyboard.
     /// The palette (⌘K), while open (`glass_palette`).
     palette: Option<glass_palette::Palette>,
+    /// The palette just closed, drawn on while it eases out.
+    palette_leaving: Option<glass_palette::Palette>,
     /// The toast last drawn (`glass_toast`), by its number.
     toast_seen: Option<u64>,
     root_focus: FocusHandle,
@@ -541,6 +557,8 @@ struct Launcher {
     /// When page switches last checked every account's sign-in.
     auth_checked: Option<Instant>,
     sign_in_target: Option<account::Account>,
+    /// Why the restart the failed sign-in needs didn't happen.
+    sign_in_restart_failed: Option<String>,
     auth_busy: HashMap<String, u64>,
     auth_next: u64,
     /// An ownership recheck Play asked for while another account job for its account was
@@ -595,6 +613,10 @@ struct Launcher {
     proxy_input: line_edit::LineEdit,
     proxy_focused: bool,
     proxy_focus: FocusHandle,
+    cert_input: line_edit::LineEdit,
+    cert_focused: bool,
+    cert_error: Option<String>,
+    cert_focus: FocusHandle,
     /// Offline player name input field
     player_name_input: line_edit::LineEdit,
     player_name_focused: bool,
@@ -628,6 +650,8 @@ struct Launcher {
     download_seen: Option<(Instant, usize)>,
     /// The tab open under Home's hero (`home_tabs.rs`).
     home_tab: home_tabs::HomeTab,
+    /// The open Mods project was reached from Home's Installed mods tab.
+    mods_back_home: bool,
     /// Home's Play or folder menu, while open (glass look).
     home_menu: glass_home::HomeMenu,
     /// Whether the pointer is over Home's folder button, which then shows its ⋯.
@@ -697,6 +721,11 @@ struct Launcher {
     game_packs: packs_page::Packs,
     /// The games' answers about their shader API seen so far (`game_shader_api::answers`).
     shader_answers: u64,
+    /// `native_status::answers` when last drawn: native mod files a worker found changed.
+    native_answers: u64,
+    /// Whether the sign-ins were read again after the keychain answered late
+    /// ([`Self::read_after_late_keychain`]).
+    late_keychain_read: bool,
     world_packs: datapacks_page::WorldPacks,
     export: Option<export_page::ExportPanel>,
     launch: Option<launch_page::LaunchPanel>,
@@ -727,15 +756,17 @@ struct Launcher {
 
 actions!(horizon_launcher, [Quit, CloseWindow]);
 
-/// What closing the last window does: stop the servers this launcher started, send the telemetry,
-/// exit. A game that is running keeps running. Cmd+Q goes through here too.
+/// What closing the last window does: stop a start whose game isn't running yet and the servers
+/// this launcher started, send the telemetry, exit. A game that is running keeps running. Cmd+Q
+/// goes through here too.
 fn shut_down(cx: &mut App) {
+    play_step::stop_on_quit();
     backend::prepare_job::stop_on_quit();
-    servers_page::stop_on_quit();
+    internet::stop_on_quit();
     telemetry::send_before_exit();
     // A downloaded launcher update goes in once this process has exited; the game keeps running.
     horizon_launcher::update_handoff::on_close();
-    cx.quit()
+    internet::quit(cx)
 }
 
 /// The macOS shortcuts: Cmd+Q quits, Cmd+W closes the window.
@@ -1147,6 +1178,7 @@ mod tests {
             group: None,
             version: None,
             channel: Channel::Nightly,
+            held: Default::default(),
             native_profile: Default::default(),
             played: Duration::ZERO,
             last_played: None,

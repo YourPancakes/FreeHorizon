@@ -311,7 +311,8 @@ impl Game<'_> {
             fill_from_account(&mut entry.textures, &textures);
         }
         let mut resolved: Vec<(u128, String)> = Vec::new();
-        // PlayerSkin.model of each resolved skin: the textures' `slim`.
+        // PlayerSkin.model of each resolved skin: the textures' `slim`, plus
+        // the local player's launcher offline skin (both kept as `skin_slim`).
         let mut slim = std::collections::HashSet::new();
         // PlayerSkin.cape of each resolved skin.
         let mut capes: HashMap<u128, String> = HashMap::new();
@@ -420,7 +421,8 @@ impl Game<'_> {
             let (mut skin, mut is_slim) = self.drawn_skin(own, skin_of(&skins, own));
             // The profile wears no skin of its own (offline, the integrated server): the name's
             // skin from Ely.by, unless the launcher gave one.
-            if !replay && !launcher_skin
+            if !replay
+                && !launcher_skin
                 && !skin.starts_with("skins/")
                 && let Some((ely, slim)) = self.ely_local_location()
             {
@@ -450,10 +452,11 @@ impl Game<'_> {
             self.reapply_local_player_skin_override();
         }
         if let Some(r) = self.remote.as_mut()
-            && r.skins != skins
+            && (r.skins != skins || r.skin_slim != slim)
         {
             r.skins_revision = r.skins_revision.wrapping_add(1);
             r.skins = skins;
+            r.skin_slim = slim;
         }
     }
 

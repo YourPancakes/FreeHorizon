@@ -52,11 +52,9 @@ impl Launcher {
         let head = div()
             .flex_none()
             .size(px(56.))
-            .rounded(px(14.))
-            .overflow_hidden()
             .child(
                 self.profile_heads
-                    .draw(uuid.as_deref(), 56., self.scale, &t),
+                    .draw(uuid.as_deref(), 56., 14., self.scale, &t),
             );
         let header = div().flex().items_center().gap(px(16.)).child(head).child(
             div()
@@ -175,8 +173,6 @@ impl Launcher {
             .flex_col()
             .rounded(px(16.))
             .bg(white(0.045))
-            .border_1()
-            .border_color(white(ui::edge::REST))
             .p(px(24.))
             .child(
                 div()
@@ -243,6 +239,7 @@ impl Launcher {
                             .child(self.profile_heads.draw(
                                 Some(uuid.as_str()),
                                 24.,
+                                0.,
                                 self.scale,
                                 &t,
                             ))
