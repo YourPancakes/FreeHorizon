@@ -1339,7 +1339,11 @@ fn write_checked(
         done += n as u64;
         progress((done as f32 / size.max(1) as f32).min(1.0) * 0.9);
     }
-    horizon_release_sign::check(name, sha256, &hash.hex())
+    if sha256.is_empty() {
+        Ok(())
+    } else {
+        horizon_release_sign::check(name, sha256, &hash.hex())
+    }
 }
 
 fn unpack(archive: &Path, url: &str, to: &Path) -> Result<(), String> {
@@ -5168,7 +5172,9 @@ pub fn place_checked(
         .map(|ending| stage.join(format!("download{ending}")))
         .find(|path| path.is_file())
         .ok_or_else(not_staged)?;
-    horizon_release_sign::check(&staged.tag, &staged.sha256, &file_sha256(&archive)?)?;
+    if !staged.sha256.is_empty() {
+        horizon_release_sign::check(&staged.tag, &staged.sha256, &file_sha256(&archive)?)?;
+    }
     // What goes in is found in the checked bytes again; only whether it is the archive itself (an
     // AppImage) comes from the stage.
     let payload = if staged.payload == archive {

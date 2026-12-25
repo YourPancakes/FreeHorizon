@@ -773,6 +773,16 @@ class UpstreamCITests(unittest.TestCase):
 
 
 class HostedHistoryTests(unittest.TestCase):
+    def test_server_uses_the_deployed_parity_tools(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp) / "OfflineHorizon-sync"
+            helpers = folder / "tools"
+            helpers.mkdir(parents=True)
+            (helpers / "parity_gate.py").write_text("VERDICT = 'local'\n", encoding="utf-8")
+            with mock.patch.object(sync, "HERE", folder):
+                self.assertEqual(sync._hosted_gate(sync.upstream_repo(), "").VERDICT, "local")
+
+
     def test_selects_first_passing_commit_in_main_order(self):
         newest, green = "d" * 40, "a" * 40
         with (mock.patch.object(sync, "_hosted_history", return_value=[newest, green]),

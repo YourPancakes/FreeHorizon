@@ -831,7 +831,8 @@ def _hosted_gate(repo: str, token: str):
     import importlib.util
     import sys
 
-    tools = HERE.parent
+    # The standalone server deployment carries the same two modules under tools/.
+    tools = HERE.parent if HERE.name == "offlinehorizon_sync" else HERE / "tools"
     path = tools / "parity_gate.py"
     if not path.is_file():
         raise SyncError("Missing tools/parity_gate.py from the verified Horizon checkout")
