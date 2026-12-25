@@ -92,6 +92,7 @@ jobs:
             archive: horizon-linux-x86_64.tar.gz
             folder: horizon-linux-x86_64
             extension: ''
+            cargo_jobs: '2'
           - os: windows-2025
             name: windows-x64
             pe_arch: x64
@@ -111,6 +112,7 @@ jobs:
     env:
       HORIZON_VERSION: ${{ needs.source.outputs.version }}
       RUSTFLAGS: ${{ matrix.rustflags }}
+      CARGO_BUILD_JOBS: ${{ matrix.cargo_jobs }}
       HORIZON_TELEMETRY_URL: 'off'
     defaults:
       run:
@@ -131,13 +133,29 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig1-dev libvulkan-dev
+          free -h
+          df -h /
       - name: Build all game and server executables
         run: |
-          cargo build --release --locked \
-            -p horizon-official --bin horizon-official \
-            -p horizon-ctl --bin horizon-ctl \
-            -p horizon-prepare --bin horizon-prepare \
-            -p horizon-server --bin horizon-server
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == 'Linux' ]]; then
+            # Build sequentially on the 16 GB ubuntu-24.04 runner so ThinLTO does not OOM/SIGTERM.
+            for spec in \
+              "horizon-prepare:horizon-prepare" \
+              "horizon-ctl:horizon-ctl" \
+              "horizon-server:horizon-server" \
+              "horizon-official:horizon-official"; do
+              pkg="${spec%%:*}"
+              bin="${spec##*:}"
+              cargo build --release --locked -p "$pkg" --bin "$bin"
+            done
+          else
+            cargo build --release --locked \
+              -p horizon-official --bin horizon-official \
+              -p horizon-ctl --bin horizon-ctl \
+              -p horizon-prepare --bin horizon-prepare \
+              -p horizon-server --bin horizon-server
+          fi
       - name: Check Windows game and tool architectures
         if: runner.os == 'Windows'
         run: |
