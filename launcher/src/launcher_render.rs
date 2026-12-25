@@ -495,7 +495,7 @@ impl Launcher {
             .max_w(px(520.))
             .bg(t.page)
             .border_1()
-            .border_color(t.outline)
+            .border_color(t.rule)
             .rounded(px(theme::RADIUS))
             .p(px(28.))
             .gap(px(16.))
