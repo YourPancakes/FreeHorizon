@@ -629,14 +629,26 @@ class OfflineTelemetryPolicyTests(unittest.TestCase):
             file.write_text(
                 'pub use horizon_platform::system::scrub;\n'
                 'pub fn endpoint() -> Option<String> {\n'
-                '    resolve(std::env::var("HORIZON_TELEMETRY_URL").ok().as_deref())\n'
-                '}\n\nfn resolve(var: Option<&str>) -> Option<String> { None }\n',
+                '    resolve(\n'
+                '        std::env::var("HORIZON_TELEMETRY_URL").ok().as_deref(),\n'
+                '        DEFAULT_ENDPOINT,\n'
+                '    )\n'
+                '}\n\n'
+                '/// Where the live count is read (`live::fetch`), if anywhere: an address of its own, which only\n'
+                '/// serves the count. `HORIZON_TELEMETRY_URL` changes it or turns it off like [`endpoint`].\n'
+                'pub fn count_endpoint() -> Option<String> {\n'
+                '    resolve(\n'
+                '        std::env::var("HORIZON_TELEMETRY_URL").ok().as_deref(),\n'
+                '        horizon_addresses::PLAYER_COUNT,\n'
+                '    )\n'
+                '}\n\nfn resolve(var: Option<&str>, default: &str) -> Option<String> { None }\n',
                 encoding="utf-8"
             )
             sync.enforce_offline_telemetry(Path(tmp))
             result = file.read_text(encoding="utf-8")
             self.assertIn('pub use horizon_platform::system::scrub;', result)
             self.assertIn('pub fn endpoint() -> Option<String> {\n    None\n}', result)
+            self.assertIn('pub fn count_endpoint() -> Option<String> {\n    None\n}', result)
             self.assertIn('#[cfg(test)]\nfn resolve(', result)
 
     def test_changed_official_api_blocks_privacy_patch(self):
@@ -935,6 +947,33 @@ class GitSynchronizationTests(unittest.TestCase):
         self.ci_patch.stop()
         self.green_patch.stop()
         self.ancestry_patch.stop()
+
+    def test_stale_staging_dirs_are_pruned_under_lock(self):
+        self.work.mkdir()
+        stale = self.work / "sync-orphaned"
+        (stale / "fork").mkdir(parents=True)
+        (stale / "fork" / "leftover").write_text("partial clone\n", encoding="utf-8")
+        regular_file = self.work / "sync-note.txt"
+        regular_file.write_text("keep\n", encoding="utf-8")
+        other_dir = self.work / "keep-dir"
+        other_dir.mkdir()
+        link = self.work / "sync-link"
+        try:
+            link.symlink_to(other_dir, target_is_directory=True)
+        except OSError:
+            link = None
+        with mock.patch.object(sync, "upstream_ci_ready",
+                               return_value=(False, "ci.yml: in_progress / pending")):
+            result = sync.run_once(dry_run=True, source=self.source,
+                                   work_root=self.work, upstream=str(self.upstream),
+                                   fork=str(self.source), base_sha=self.base,
+                                   manifest=self.manifest, force_sha=self.base)
+        self.assertEqual(result["result"], "waiting_upstream_ci")
+        self.assertFalse(stale.exists())
+        self.assertTrue(regular_file.is_file())
+        self.assertTrue(other_dir.is_dir())
+        expected = [regular_file] + ([link] if link is not None else [])
+        self.assertEqual(sorted(self.work.glob("sync-*")), sorted(expected))
 
     def test_red_upstream_does_not_clone_or_publish(self):
         with mock.patch.object(sync, "upstream_ci_ready",
