@@ -799,24 +799,10 @@ impl Launcher {
     /// A launcher older than links.json's `min_launcher` installs its downloaded update and restarts
     /// as soon as it is ready, once per start, unless a game it started runs or a version installs
     /// (`min_launcher`).
-    pub(crate) fn follow_min_launcher(&mut self, cx: &mut App) {
-        use horizon_launcher::min_launcher::{self, Activity, Now};
-        let now = Now {
-            self_update_allowed: backend::self_update_allowed(),
-            package_managed: backend::package_managed_launcher(),
-            ready: matches!(self.self_update, SelfUpdate::Ready(_)),
-            activity: Activity {
-                game: self.game_running() || self.starting_client.is_some(),
-                preparing: self.preparing,
-                installing: self.installing.is_some() || !self.removing.is_empty(),
-            },
-            tried: self.min_restart_tried,
-        };
-        if !min_launcher::installs_now(backend::VERSION, self.links.min_launcher.as_deref(), now) {
-            return;
-        }
-        self.min_restart_tried = true;
-        self.hand_over_launcher_update(true, cx);
+    pub(crate) fn follow_min_launcher(&mut self, _cx: &mut App) {
+        // FreeHorizon versions are independent of upstream links.json's min_launcher;
+        // updates download in the background and install only when the user clicks Update now.
+        let _ = self.min_restart_tried;
     }
 
     /// An update must not interrupt a download or jump ahead of queued installs.

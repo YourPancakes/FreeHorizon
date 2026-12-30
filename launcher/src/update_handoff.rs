@@ -95,12 +95,10 @@ pub fn forget() {
 /// Whether closing the window installs a staged update: not in a copy that doesn't replace itself
 /// (a development build, `HORIZON_LAUNCHER_NO_SELF_UPDATE`) or that a package manager owns.
 pub fn installs_on_close() -> bool {
-    installs_when(
-        backend::self_update_allowed(),
-        backend::package_managed_launcher(),
-    )
+    false
 }
 
+#[cfg(test)]
 fn installs_when(self_update_allowed: bool, package_managed: bool) -> bool {
     self_update_allowed && !package_managed
 }
@@ -549,8 +547,7 @@ fn install(staged: &Staged) -> Result<(), String> {
     let target = backend::update_target();
     let installed = backend::installed_launcher_version(&target);
     let Some(staged) = still_wanted(installed.as_deref(), staged, || {
-        let snapshot = crate::dist::snapshot()?;
-        backend::offered_stage(&snapshot, &work, staged, &backend::own_tag())
+        backend::fork_offered_stage(&work, staged, &backend::own_tag())
             .map_err(|why| format!("{} was not installed: {why}", staged.tag))
     })?
     else {

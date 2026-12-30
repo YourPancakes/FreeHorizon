@@ -916,29 +916,162 @@ fn fork_tags_for(entries: &[serde_json::Value], asset: Option<&str>) -> Vec<Stri
         .collect()
 }
 
-fn fork_launcher_release(json: &serde_json::Value, asset: &str) -> Option<Release> {
-    let tag = json["tag_name"].as_str()?;
-    let version = tag.strip_prefix('v').or_else(|| launcher_version(tag))?;
-    let parts: Vec<_> = version.split('.').collect();
-    if parts.len() != 3 || !parts.iter().all(|n| n.parse::<u32>().is_ok()) {
+#[derive(Clone, Debug)]
+struct ForkLauncherAsset {
+    release: Release,
+    asset_name: String,
+    url: String,
+    size: u64,
+    sha256: String,
+}
+
+fn is_fork_semver(version: &str) -> bool {
+    let mut parts = version.split('.');
+    parts.clone().count() == 3
+        && parts.all(|n| {
+            !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) && n.parse::<u32>().is_ok()
+        })
+}
+
+fn is_sha256_hex(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn fork_release_download_url(release_tag: &str, asset: &str) -> String {
+    format!("https://github.com/{LAUNCHER_REPO}/releases/download/{release_tag}/{asset}")
+}
+
+fn fetch_fork_sums(url: &str) -> Result<Vec<u8>, String> {
+    let response = get(url)?;
+    let mut body = Vec::new();
+    crate::dist::AtMost::new(response.into_reader(), crate::dist::MAX_SUMS, url)
+        .read_to_end(&mut body)
+        .map_err(|e| format!("Download interrupted: {e}"))?;
+    Ok(body)
+}
+
+fn fork_asset_sha256(
+    json: &serde_json::Value,
+    release_tag: &str,
+    asset: &str,
+    file: &serde_json::Value,
+    fetch_sums: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+) -> Option<String> {
+    if let Some(digest) = file.get("digest").filter(|v| !v.is_null()) {
+        let hex = digest.as_str()?.strip_prefix("sha256:")?;
+        return is_sha256_hex(hex).then(|| hex.to_owned());
+    }
+    let sums_name = horizon_release_sign::SUMS;
+    let sums_url = fork_release_download_url(release_tag, sums_name);
+    if !json["assets"].as_array()?.iter().any(|f| {
+        f["name"] == sums_name
+            && f["state"] == "uploaded"
+            && f["size"]
+                .as_u64()
+                .is_some_and(|size| size > 0 && size <= crate::dist::MAX_SUMS)
+            && f["browser_download_url"].as_str() == Some(sums_url.as_str())
+    }) {
         return None;
     }
+    let bytes = fetch_sums(&sums_url).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut matches = horizon_release_sign::parse_sums(text)
+        .ok()?
+        .into_iter()
+        .filter(|(name, _)| name == asset);
+    let (_, hex) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    is_sha256_hex(&hex).then_some(hex)
+}
+
+fn fork_launcher_release_asset(
+    json: &serde_json::Value,
+    asset: &str,
+    fetch_sums: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+) -> Option<ForkLauncherAsset> {
+    if asset.is_empty() || asset.contains(['/', '\\', '?', '#']) {
+        return None;
+    }
+    if json["draft"] != false || json["prerelease"] != false {
+        return None;
+    }
+    let release_tag = json["tag_name"].as_str()?;
+    let version = release_tag.strip_prefix('v')?;
+    if !is_fork_semver(version) {
+        return None;
+    }
+    let expected_url = fork_release_download_url(release_tag, asset);
     let file = json["assets"]
         .as_array()?
         .iter()
         .find(|f| f["name"] == asset)?;
-    Some(Release {
-        tag: format!("{LAUNCHER_TAG_PREFIX}{version}"),
-        name: format!("FreeHorizon {version}"),
-        body: String::new(),
-        date: String::new(),
-        time: String::new(),
-        asset: Some((download_page(""), file["size"].as_u64()?)),
-        withdrawn: false,
-        prerelease: false,
-        nightly: None,
-        minecraft: None,
+    if file["state"] != "uploaded" {
+        return None;
+    }
+    let size = file["size"].as_u64().filter(|&s| s > 0)?;
+    if file["browser_download_url"].as_str() != Some(expected_url.as_str()) {
+        return None;
+    }
+    let sha256 = fork_asset_sha256(json, release_tag, asset, file, fetch_sums)?;
+    Some(ForkLauncherAsset {
+        release: Release {
+            tag: format!("{LAUNCHER_TAG_PREFIX}{version}"),
+            name: format!("FreeHorizon {version}"),
+            body: String::new(),
+            date: String::new(),
+            time: String::new(),
+            asset: Some((expected_url.clone(), size)),
+            withdrawn: false,
+            prerelease: false,
+            nightly: None,
+            minecraft: None,
+        },
+        asset_name: asset.to_owned(),
+        url: expected_url,
+        size,
+        sha256,
     })
+}
+
+fn fork_launcher_release(json: &serde_json::Value, asset: &str) -> Option<Release> {
+    fork_launcher_release_asset(json, asset, fetch_fork_sums).map(|found| found.release)
+}
+
+fn fork_launcher_target_with(
+    tag: &str,
+    own: &str,
+    asset: Option<&str>,
+    fetch_release: impl FnOnce(&str) -> Result<serde_json::Value, String>,
+    fetch_sums: impl FnOnce(&str) -> Result<Vec<u8>, String>,
+) -> Result<ForkLauncherAsset, String> {
+    let not_offered = || format!("{tag} is not a launcher update {LAUNCHER_REPO} offers.");
+    let asset = asset.ok_or_else(not_offered)?;
+    let version = launcher_version(tag).ok_or_else(not_offered)?;
+    if !is_fork_semver(version) || compare_launcher_versions(tag, own).is_le() {
+        return Err(not_offered());
+    }
+    let expected_tag = format!("{LAUNCHER_TAG_PREFIX}{version}");
+    let api_url = format!("https://api.github.com/repos/{LAUNCHER_REPO}/releases/tags/v{version}");
+    let json = fetch_release(&api_url)?;
+    fork_launcher_release_asset(&json, asset, fetch_sums)
+        .filter(|found| found.release.tag == expected_tag)
+        .ok_or_else(not_offered)
+}
+
+fn fork_launcher_target(
+    tag: &str,
+    own: &str,
+    asset: Option<&str>,
+) -> Result<ForkLauncherAsset, String> {
+    fork_launcher_target_with(
+        tag,
+        own,
+        asset,
+        |api_url| serde_json::from_slice(&get_bytes(api_url)?).map_err(|e| e.to_string()),
+        fetch_fork_sums,
+    )
 }
 
 /// The newest Horizon release that has a build for this platform.
@@ -1357,11 +1490,7 @@ fn write_checked(
         done += n as u64;
         progress((done as f32 / size.max(1) as f32).min(1.0) * 0.9);
     }
-    if sha256.is_empty() {
-        Ok(())
-    } else {
-        horizon_release_sign::check(name, sha256, &hash.hex())
-    }
+    horizon_release_sign::check(name, sha256, &hash.hex())
 }
 
 fn unpack(archive: &Path, url: &str, to: &Path) -> Result<(), String> {
@@ -4850,8 +4979,14 @@ fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
 
 /// Development builds and `HORIZON_LAUNCHER_NO_SELF_UPDATE` never replace themselves.
 pub fn self_update_allowed() -> bool {
-    // A FreeHorizon update opens the fork release page. Never replace it with upstream.
-    false
+    self_update_allowed_in(
+        cfg!(debug_assertions),
+        std::env::var_os("HORIZON_LAUNCHER_NO_SELF_UPDATE").is_some(),
+    )
+}
+
+fn self_update_allowed_in(debug: bool, opt_out: bool) -> bool {
+    !debug && !opt_out
 }
 
 /// The version in `horizon-launcher --version`'s output (`horizon-launcher 0.1.5`).
@@ -5409,9 +5544,7 @@ pub fn place_checked(
         .map(|ending| stage.join(format!("download{ending}")))
         .find(|path| path.is_file())
         .ok_or_else(not_staged)?;
-    if !staged.sha256.is_empty() {
-        horizon_release_sign::check(&staged.tag, &staged.sha256, &file_sha256(&archive)?)?;
-    }
+    horizon_release_sign::check(&staged.tag, &staged.sha256, &file_sha256(&archive)?)?;
     // What goes in is found in the checked bytes again; only whether it is the archive itself (an
     // AppImage) comes from the stage.
     let payload = if staged.payload == archive {
@@ -5468,27 +5601,16 @@ pub fn stage_update(
     {
         return Ok(None);
     }
-    let asset = launcher_asset().unwrap_or_default();
-    let (pinned, proof) =
-        launcher_pinned(&crate::dist::snapshot()?, &release.tag, &own_tag(), asset)?;
+    let target = fork_launcher_target(&release.tag, &own_tag(), launcher_asset())?;
     let work = update_work_dir();
     remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
-    PendingUpdate::prepare(&work, |stage| {
-        // The proof stays with the stage: the handoff checks it again with the roles of its day.
-        for (name, bytes) in [horizon_release_sign::SUMS, horizon_release_sign::SIGNATURE]
-            .into_iter()
-            .zip(proof)
-        {
-            fs::write(stage.join(name), bytes).map_err(|e| e.to_string())?;
-        }
-        fill_stage(stage, &release.tag, &pinned, &progress)
-    })
-    .map(Some)
+    PendingUpdate::prepare(&work, |stage| fill_fork_stage(stage, &target, &progress)).map(Some)
 }
 
 /// The launcher archive `asset` of `tag`, as the snapshot offers it ([`offered_launcher`]), with
 /// the `SHA256SUMS` and signature that prove it. Each base's pair is checked together: a wrong
 /// pair gives way to the next base.
+#[cfg(test)]
 pub(crate) fn launcher_pinned(
     snapshot: &crate::dist::Snapshot,
     tag: &str,
@@ -5510,6 +5632,7 @@ pub(crate) fn launcher_pinned(
 
 /// `tag` and its file `asset` when the snapshot offers them as an update for the launcher `own`:
 /// only a strictly newer launcher the list names.
+#[cfg(test)]
 fn offered_launcher<'a>(
     snapshot: &'a crate::dist::Snapshot,
     tag: &str,
@@ -5533,6 +5656,7 @@ fn offered_launcher<'a>(
 /// `staged` as the handoff's own snapshot still offers it to the launcher `own`: the stage's
 /// `SHA256SUMS` and signature checked again with today's roles, and the archive's SHA-256 taken
 /// from the list's pin, never from whoever started the handoff.
+#[cfg(test)]
 pub(crate) fn offered_stage(
     snapshot: &crate::dist::Snapshot,
     work: &Path,
@@ -5562,20 +5686,49 @@ pub(crate) fn offered_stage(
     })
 }
 
-fn fill_stage(
+/// `staged` as [`LAUNCHER_REPO`] still offers it to the launcher `own`: re-fetched from the
+/// fork's release API so the SHA-256 comes from the release, never from whoever started the handoff.
+pub(crate) fn fork_offered_stage(
+    work: &Path,
+    staged: &Staged,
+    own: &str,
+) -> Result<Staged, String> {
+    stage_folder(work, &staged.payload).ok_or_else(|| {
+        format!(
+            "{} is not a launcher update this launcher downloaded.",
+            staged.payload.display()
+        )
+    })?;
+    let target = fork_launcher_target(&staged.tag, own, launcher_asset())?;
+    Ok(Staged {
+        sha256: target.sha256,
+        ..staged.clone()
+    })
+}
+
+fn fill_fork_stage(
     stage: &Path,
-    tag: &str,
-    pinned: &Pinned,
+    target: &ForkLauncherAsset,
     progress: &impl Fn(f32),
 ) -> Result<Staged, String> {
-    let url = pinned.name.as_str();
+    let url = target.url.as_str();
     let archive = stage.join(archive_name(url));
-    pinned.download(&archive, progress)?;
+    let response = get(url)?;
+    let reader = crate::dist::AtMost::exactly(response.into_reader(), target.size, url);
+    save_checked_until(
+        reader,
+        target.size,
+        &target.asset_name,
+        &target.sha256,
+        &archive,
+        progress,
+        &|| Ok(()),
+    )?;
     let staged = |payload| {
         Ok(Staged {
-            tag: tag.to_owned(),
+            tag: target.release.tag.clone(),
             payload,
-            sha256: pinned.sha256.clone(),
+            sha256: target.sha256.clone(),
         })
     };
     // An AppImage is the whole program: the new one takes the place of the file `$APPIMAGE` names
@@ -5584,7 +5737,8 @@ fn fill_stage(
     if appimage_path().is_some() {
         if !url.ends_with(".AppImage") {
             return Err(format!(
-                "{tag} is not an AppImage, and this launcher runs from one. Install it from its release page instead."
+                "{} is not an AppImage, and this launcher runs from one. Install it from its release page instead.",
+                target.release.tag
             ));
         }
         return staged(archive);
@@ -6611,12 +6765,211 @@ mod tests {
 
     #[test]
     fn fork_release_requires_the_current_platform() {
-        let json =
-            serde_json::json!({"tag_name": "v0.2.19", "assets": [{"name": "a.zip", "size": 20}]});
-        let update = fork_launcher_release(&json, "a.zip").unwrap();
-        assert_eq!(update.tag, "launcher@0.2.19");
-        assert!(update.asset.unwrap().0.contains(LAUNCHER_REPO));
-        assert!(fork_launcher_release(&json, "other.zip").is_none());
+        let digest = "a".repeat(64);
+        let url = format!(
+            "https://github.com/{LAUNCHER_REPO}/releases/download/v0.2.23/a.zip"
+        );
+        let mut json = serde_json::json!({
+            "tag_name": "v0.2.23",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": "a.zip",
+                "state": "uploaded",
+                "size": 20,
+                "digest": format!("sha256:{digest}"),
+                "browser_download_url": url,
+            }]
+        });
+        let parse = |value: &serde_json::Value, asset: &str| {
+            fork_launcher_release_asset(value, asset, |_| Err("unexpected sums fetch".into()))
+        };
+        let found = parse(&json, "a.zip").unwrap();
+        assert_eq!(found.release.tag, "launcher@0.2.23");
+        assert_eq!(found.release.asset, Some((url.clone(), 20)));
+        assert_eq!(found.url, url);
+        assert_eq!(found.sha256, digest);
+        assert!(parse(&json, "other.zip").is_none());
+
+        let mut upstream = json.clone();
+        upstream["assets"][0]["browser_download_url"] =
+            "https://github.com/horizon-rust/horizon/releases/download/v0.2.23/a.zip".into();
+        assert!(parse(&upstream, "a.zip").is_none());
+
+        let mut bad_url = json.clone();
+        bad_url["assets"][0]["browser_download_url"] =
+            format!("https://github.com/{LAUNCHER_REPO}/releases/download/v0.2.24/a.zip").into();
+        assert!(parse(&bad_url, "a.zip").is_none());
+
+        let mut draft = json.clone();
+        draft["draft"] = true.into();
+        assert!(parse(&draft, "a.zip").is_none());
+
+        let mut pre = json.clone();
+        pre["prerelease"] = true.into();
+        assert!(parse(&pre, "a.zip").is_none());
+
+        let mut pending = json.clone();
+        pending["assets"][0]["state"] = "starter".into();
+        assert!(parse(&pending, "a.zip").is_none());
+
+        let mut empty = json.clone();
+        empty["assets"][0]["size"] = 0.into();
+        assert!(parse(&empty, "a.zip").is_none());
+
+        let mut bad_tag = json.clone();
+        bad_tag["tag_name"] = "launcher@0.2.23".into();
+        assert!(parse(&bad_tag, "a.zip").is_none());
+
+        json["assets"][0]["digest"] = "sha256:not-hex".into();
+        assert!(parse(&json, "a.zip").is_none());
+
+        json["assets"][0]["digest"] = format!("sha256:{}", "A".repeat(64)).into();
+        assert!(parse(&json, "a.zip").is_none());
+    }
+
+    #[test]
+    fn fork_release_falls_back_to_sha256sums_only_when_digest_is_absent() {
+        let digest = "b".repeat(64);
+        let sums = horizon_release_sign::sums_file(&[("a.zip".into(), digest.clone())]);
+        let base = format!("https://github.com/{LAUNCHER_REPO}/releases/download/v0.2.23");
+        let json = serde_json::json!({
+            "tag_name": "v0.2.23",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "a.zip",
+                    "state": "uploaded",
+                    "size": 20,
+                    "browser_download_url": format!("{base}/a.zip"),
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "state": "uploaded",
+                    "size": sums.len(),
+                    "browser_download_url": format!("{base}/SHA256SUMS"),
+                }
+            ]
+        });
+        let found = fork_launcher_release_asset(&json, "a.zip", |url| {
+            assert_eq!(url, format!("{base}/SHA256SUMS"));
+            Ok(sums.as_bytes().to_vec())
+        })
+        .unwrap();
+        assert_eq!(found.sha256, digest);
+
+        // Duplicate entries in SHA256SUMS fail closed.
+        let dup = format!("{sums}{sums}");
+        assert!(
+            fork_launcher_release_asset(&json, "a.zip", |_| Ok(dup.as_bytes().to_vec())).is_none()
+        );
+
+        // Untrusted SHA256SUMS URL fails closed without fetching.
+        let mut bad_sums = json.clone();
+        bad_sums["assets"][1]["browser_download_url"] =
+            "https://github.com/horizon-rust/horizon/releases/download/v0.2.23/SHA256SUMS".into();
+        assert!(fork_launcher_release_asset(&bad_sums, "a.zip", |_| {
+            panic!("should not fetch untrusted SHA256SUMS")
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn fork_self_update_policy_and_version_comparison() {
+        assert!(self_update_allowed_in(false, false));
+        assert!(!self_update_allowed_in(false, true));
+        assert!(!self_update_allowed_in(true, false));
+        assert!(!self_update_allowed_in(true, true));
+
+        assert_eq!(
+            compare_launcher_versions("launcher@0.2.23", "v0.2.23"),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            compare_launcher_versions("launcher@0.2.24", "v0.2.23"),
+            std::cmp::Ordering::Greater
+        );
+        assert!(already_in_place(Some("0.2.23"), "launcher@0.2.23"));
+        assert!(!already_in_place(Some("0.2.23"), "launcher@0.2.24"));
+
+        let digest = "c".repeat(64);
+        let url =
+            format!("https://github.com/{LAUNCHER_REPO}/releases/download/v0.2.24/a.zip");
+        let json = serde_json::json!({
+            "tag_name": "v0.2.24",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": "a.zip",
+                "state": "uploaded",
+                "size": 20,
+                "digest": format!("sha256:{digest}"),
+                "browser_download_url": url,
+            }]
+        });
+        assert!(fork_launcher_target_with(
+            "launcher@0.2.23",
+            "v0.2.23",
+            Some("a.zip"),
+            |_| panic!("must not fetch equal version"),
+            |_| Err("unexpected".into()),
+        )
+        .is_err());
+        let target = fork_launcher_target_with(
+            "launcher@0.2.24",
+            "v0.2.23",
+            Some("a.zip"),
+            |api_url| {
+                assert_eq!(
+                    api_url,
+                    format!("https://api.github.com/repos/{LAUNCHER_REPO}/releases/tags/v0.2.24")
+                );
+                Ok(json.clone())
+            },
+            |_| Err("unexpected".into()),
+        )
+        .unwrap();
+        assert_eq!(target.sha256, digest);
+        assert!(fork_launcher_target_with(
+            "launcher@0.2.25",
+            "v0.2.23",
+            Some("a.zip"),
+            |_| Ok(json.clone()),
+            |_| Err("unexpected".into()),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn write_checked_and_place_checked_reject_empty_and_wrong_sha256() {
+        let dir = scratch("fork-sha256-required");
+        let to = dir.join("download.zip");
+        let bytes: &[u8] = b"payload";
+        assert!(save_checked_until(bytes, 0, "a.zip", "", &to, &|_: f32| {}, &|| Ok(())).is_err());
+        assert!(!to.exists());
+
+        let work = dir.join("work");
+        let stage = new_stage_folder(&work).unwrap();
+        let archive = stage.join("download.zip");
+        fs::write(&archive, bytes).unwrap();
+        let staged = Staged {
+            tag: "launcher@0.2.24".into(),
+            payload: archive.clone(),
+            sha256: String::new(),
+        };
+        assert!(place_checked(&work, &staged, |_| Ok(())).is_err());
+        let wrong = Staged {
+            sha256: "0".repeat(64),
+            ..staged.clone()
+        };
+        assert!(place_checked(&work, &wrong, |_| Ok(())).is_err());
+        let right = Staged {
+            sha256: horizon_release_sign::sha256_hex(bytes),
+            ..staged
+        };
+        assert!(place_checked(&work, &right, |_| Ok(())).is_ok());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
