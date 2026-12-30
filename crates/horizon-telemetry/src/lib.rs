@@ -50,12 +50,17 @@ pub fn endpoint() -> Option<String> {
     None
 }
 
+/// Where the live count is read (`live::fetch`), if anywhere: disabled in FreeHorizon.
+pub fn count_endpoint() -> Option<String> {
+    None
+}
+
 #[cfg(test)]
-fn resolve(var: Option<&str>) -> Option<String> {
+fn resolve(var: Option<&str>, default: &str) -> Option<String> {
     match var.map(str::trim) {
         Some("off" | "none" | "0") => None,
         Some(url) if !url.is_empty() => Some(url.trim_end_matches('/').to_owned()),
-        _ => Some(DEFAULT_ENDPOINT.to_owned()),
+        _ => Some(default.to_owned()),
     }
 }
 
@@ -132,13 +137,19 @@ mod tests {
 
     #[test]
     fn the_endpoint_defaults_to_the_server_and_can_be_moved_or_turned_off() {
-        assert_eq!(resolve(None).as_deref(), Some(DEFAULT_ENDPOINT));
-        assert_eq!(resolve(Some(" ")).as_deref(), Some(DEFAULT_ENDPOINT));
         assert_eq!(
-            resolve(Some("http://127.0.0.1:8080/")).as_deref(),
+            resolve(None, DEFAULT_ENDPOINT).as_deref(),
+            Some(DEFAULT_ENDPOINT)
+        );
+        assert_eq!(
+            resolve(Some(" "), DEFAULT_ENDPOINT).as_deref(),
+            Some(DEFAULT_ENDPOINT)
+        );
+        assert_eq!(
+            resolve(Some("http://127.0.0.1:8080/"), DEFAULT_ENDPOINT).as_deref(),
             Some("http://127.0.0.1:8080")
         );
-        assert_eq!(resolve(Some("off")), None);
+        assert_eq!(resolve(Some("off"), DEFAULT_ENDPOINT), None);
         assert!(DEFAULT_ENDPOINT.starts_with("https://") && !DEFAULT_ENDPOINT.ends_with('/'));
     }
 }

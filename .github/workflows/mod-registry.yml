@@ -1,6 +1,6 @@
 name: mod-registry
-# The submission service is its own workspace (crates/horizon-mod-registry), so the checks job doesn't build
-# it: this one does, when it or horizon-mod-package (the checks it shares with the launcher and the game) changes.
+# This service has its own Cargo.lock. Cover its local dependencies on both pushes and pull requests.
+# The mod vocabulary generator also reads hook sources, handwritten codecs and its state inventory outside that graph.
 on:
   workflow_dispatch:
 

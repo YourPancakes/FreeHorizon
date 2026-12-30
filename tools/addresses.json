@@ -37,7 +37,6 @@
     "horizon.mods.dev": "a translation key"
   },
   "allowed": [
-    "crates/horizon-client-render/src/pack_browser.rs api.modrinth.com",
     "crates/horizon-client/src/mod_registry.rs playhorizon.dev",
     "crates/horizon-client/src/moved_extras.rs horizon-rust.github.io",
     "crates/horizon-client/src/no_resources.rs playhorizon.dev",
@@ -54,8 +53,6 @@
     "crates/horizon-server/src/service.rs github.com",
     "launcher/src/backend.rs api.github.com",
     "launcher/src/backend.rs playhorizon.dev",
-    "launcher/src/browser.rs modrinth.com",
-    "launcher/src/browser/curseforge.rs api.curseforge.com",
     "launcher/src/browser/download.rs cdn.modrinth.com",
     "launcher/src/browser/download.rs edge.forgecdn.net",
     "launcher/src/browser/download.rs github.com",
@@ -68,8 +65,6 @@
     "launcher/src/browser/images.rs horizon-rust.github.io",
     "launcher/src/browser/images.rs media.forgecdn.net",
     "launcher/src/browser/images.rs raw.githubusercontent.com",
-    "launcher/src/browser/modrinth.rs api.modrinth.com",
-    "launcher/src/browser/modrinth.rs modrinth.com",
     "launcher/src/game_log.rs api.mclo.gs",
     "launcher/src/github_mods.rs api.github.com",
     "launcher/src/github_mods.rs codeload.github.com",

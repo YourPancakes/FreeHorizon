@@ -185,6 +185,13 @@ def cleanup_staging(staging: Path) -> None:
             time.sleep(0.25 * (attempt + 1))
 
 
+def prune_stale_staging(work_root: Path) -> None:
+    """Remove orphaned staging directories left behind by interrupted runs."""
+    for child in work_root.iterdir():
+        if child.name.startswith("sync-") and not child.is_symlink() and child.is_dir():
+            cleanup_staging(child)
+
+
 def candidate_commit_env(env: dict) -> dict:
     """Attribute owner-authorized synchronization commits to the fork owner."""
     name = "YourPancakes"
@@ -571,12 +578,27 @@ def fix_windows_mimalloc_cstr(repo: Path) -> None:
 
 
 def enforce_offline_telemetry(repo: Path) -> None:
-    """Keep upstream telemetry imports while disabling its upload endpoint."""
+    """Keep upstream telemetry imports while disabling upload and player-count endpoints."""
     file = repo / "crates" / "horizon-telemetry" / "src" / "lib.rs"
     old = ('pub fn endpoint() -> Option<String> {\n'
-           '    resolve(std::env::var("HORIZON_TELEMETRY_URL").ok().as_deref())\n'
+           '    resolve(\n'
+           '        std::env::var("HORIZON_TELEMETRY_URL").ok().as_deref(),\n'
+           '        DEFAULT_ENDPOINT,\n'
+           '    )\n'
+           '}\n\n'
+           '/// Where the live count is read (`live::fetch`), if anywhere: an address of its own, which only\n'
+           '/// serves the count. `HORIZON_TELEMETRY_URL` changes it or turns it off like [`endpoint`].\n'
+           'pub fn count_endpoint() -> Option<String> {\n'
+           '    resolve(\n'
+           '        std::env::var("HORIZON_TELEMETRY_URL").ok().as_deref(),\n'
+           '        horizon_addresses::PLAYER_COUNT,\n'
+           '    )\n'
            '}\n\nfn resolve(')
     new = ('pub fn endpoint() -> Option<String> {\n'
+           '    None\n'
+           '}\n\n'
+           '/// Where the live count is read (`live::fetch`), if anywhere: disabled in FreeHorizon.\n'
+           'pub fn count_endpoint() -> Option<String> {\n'
            '    None\n'
            '}\n\n#[cfg(test)]\nfn resolve(')
     content = file.read_text(encoding="utf-8")
@@ -1494,6 +1516,7 @@ def run_once(*, dry_run: bool = True, source: Path | None = None,
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SyncError("Another synchronization run holds the work lock") from None
+        prune_stale_staging(work_root)
         # An explicit SHA is a controlled manual build: it names the source itself, so a
         # repository that no longer answers (deleted or made private) does not block it. The
         # CI gate below still decides whether that SHA is approved.
@@ -2605,19 +2628,6 @@ index e35609b0d175d662336dd3b201508d215367d555..5260d906aca4d20eee7e676a26ed6f0a
 index 9870780e814fe7a906319b291d3d0636af01c623..051efa67abc53a8c46e5e00305d6937efeac303c 100644
 --- a/crates/horizon-client/src/game/network/remote/skins.rs
 +++ b/crates/horizon-client/src/game/network/remote/skins.rs
-@@ -214,11 +214,11 @@ impl Game<'_> {
-         r.own_profile.poll(auth);
-     }
-     /// `PlayerInfo.getSkin` for every player entity, including NPCs that are
-     /// never in the tab list: resolve each profile's textures and give the
-     /// level's player models their skin.
--    /// The 3D skin layers model for a player (Options → Skin Customization,
-+    /// The 3D skin layers model for a player (Options Р Р†РІР‚В РІР‚в„ў Skin Customization,
-     /// `threeDSkinLayers`): `kind`'s outer layer with one slab per painted
-     /// texel, built once per (skin, slim) from the decoded image the skin
-     /// downloader still holds (`horizon_client::mobs::skin_layers`). `None`
-     /// while the option is off or the image is not in memory yet.
-     pub(super) fn skin_3d_model_body(
 @@ -258,10 +258,13 @@ impl Game<'_> {
          // the viewing account's skin and cape or the launcher's offline ones. (The session's
          // brand is no marker: a server names its own.)
@@ -2632,10 +2642,9 @@ index 9870780e814fe7a906319b291d3d0636af01c623..051efa67abc53a8c46e5e00305d6937e
          r.settle_skin_signatures();
          let local = local.unwrap_or(r.profile);
          let mut entries = skin_entries(
-@@ -289,10 +292,26 @@ impl Game<'_> {
-                         verified: true,
-                     },
-                 ));
+@@ -279,10 +282,29 @@ impl Game<'_> {
+             } else if own.skin.is_some() || own.cape.is_some() {
+                 entries.push((local, own));
              }
          }
 +        // A name the server gave no textures for wears the skin Ely.by keeps
@@ -2644,15 +2653,19 @@ index 9870780e814fe7a906319b291d3d0636af01c623..051efa67abc53a8c46e5e00305d6937e
 +        // leaves the profile's default skin. The launcher's own skin outranks
 +        // it for the local player.
 +        let launcher_skin = horizon_client::skins::offline_skin().is_some();
++        let mut ely_combined;
 +        if !launcher_skin
 +            && !replay
-+            && let Some((_, entry)) = entries.iter_mut().find(|(uuid, stored)| {
-+                *uuid == local && stored.textures.skin.is_none() && stored.property.is_none()
-+            })
-+            && let Some(textures) =
-+                horizon_client::skins::elyby::textures(&self.options.player_name())
++            && let Some((_, textures)) = entries.iter_mut().find(|(uuid, _)| *uuid == local)
++            && textures.skin.is_none()
++            && r.skin_textures
++                .get(&local)
++                .is_none_or(|stored| stored.property.is_none())
++            && let Some(ely) = horizon_client::skins::elyby::textures(&self.options.player_name())
 +        {
-+            fill_from_account(&mut entry.textures, &textures);
++            ely_combined = (*textures).clone();
++            fill_from_account(&mut ely_combined, &ely);
++            *textures = &ely_combined;
 +        }
          let mut resolved: Vec<(u128, String)> = Vec::new();
          // PlayerSkin.model of each resolved skin: the textures' `slim`, plus
@@ -2789,7 +2802,7 @@ index 7d8232dac9ba3ba81514b53dc38b1584da14c578..25aa3bef9e305d2f954a2b1ad0aada15
          Err(e) => return Err(e),
      };
      fs::create_dir_all(home)?;
-     fs::write(path, with(&text, on))
+     crate::settings_file::write(&path, &with(&text, on))
  }
 @@ -80,11 +82,12 @@ mod tests {
      #[test]
@@ -2810,10 +2823,12 @@ index 7d8232dac9ba3ba81514b53dc38b1584da14c578..25aa3bef9e305d2f954a2b1ad0aada15
 index a99daddb0e23b0109ec2cf13333f60ddf0bf7c13..d9a20609787cf366af4d7c20f5f559f5f6efee48 100644
 --- a/launcher/src/account.rs
 +++ b/launcher/src/account.rs
-@@ -2679,10 +2679,67 @@ impl Accounts {
-             .into_iter()
-             .chain(self.accounts.iter().filter(|a| Some(*a) != self.selected()))
-             .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
+@@ -2582,10 +2582,67 @@ impl Accounts {
+         // The rest from one snapshot where the store can (one file decrypt/parse, no per-account
+         // lock), stopping at the first owner and keeping keychain reads lazy: only reached when
+         // the selected account doesn't own it.
+         let mut owns = |text: &str| serde_json::from_str::<Secrets>(text).is_ok_and(|s| s.owns);
+         store.any_matching(&rest, &mut owns)
      }
 ~
 +    /// Sets or changes the offline player's name and selects it.
@@ -2946,7 +2961,7 @@ index f0c95f19be0c214521ec354b8fe06321ccdc1294..a1f625b66082a3e9142e73daadca2f4e
  mod prepare_store;
  use prepare_store::{prepare_minecraft_dir, OwnerDownload, PrepareMinecraft};
 ~
- /// Authority for game, launcher and native SDK release reads on this fork.
+ /// Authority for game, launcher and native SDK release reads.
 +pub const LAUNCHER_REPO: &str = "YourPancakes/FreeHorizon";
  pub const REPO: &str = "horizon-rust/horizon";
 ~
@@ -2956,7 +2971,7 @@ index f0c95f19be0c214521ec354b8fe06321ccdc1294..a1f625b66082a3e9142e73daadca2f4e
 +    format!("https://github.com/{LAUNCHER_REPO}/issues")
  }
  pub const README_URL: &str = horizon_addresses::LAUNCHER_README;
- /// The players' page on connecting an AI agent (the website's docs/agents.md).
+ /// The players' page on connecting an AI agent (https://playhorizon.dev/docs/agents).
  pub const AGENT_DOCS_URL: &str = "https://playhorizon.dev/docs/agents";
  /// This launcher's version: the release workflow sets `HORIZON_LAUNCHER_VERSION` from the
 @@ -789,10 +790,11 @@ pub(crate) fn parse_releases(
@@ -2971,6 +2986,22 @@ index f0c95f19be0c214521ec354b8fe06321ccdc1294..a1f625b66082a3e9142e73daadca2f4e
  }
 ~
  /// Horizon builds the releases list offers, newest first: Nightlies, then releases.
+@@ -1285,11 +1285,15 @@ fn write_checked(
+         hash.update(&buf[..n]);
+         file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+         done += n as u64;
+         progress((done as f32 / size.max(1) as f32).min(1.0) * 0.9);
+     }
+-    horizon_release_sign::check(name, sha256, &hash.hex())
++    if sha256.is_empty() {
++        Ok(())
++    } else {
++        horizon_release_sign::check(name, sha256, &hash.hex())
++    }
+ }
+~
+ fn unpack(archive: &Path, url: &str, to: &Path) -> Result<(), String> {
+     let file = fs::File::open(archive).map_err(|e| e.to_string())?;
 @@ -854,12 +856,80 @@ fn game_releases_with(
      }
      out
@@ -3144,7 +3175,7 @@ index f0c95f19be0c214521ec354b8fe06321ccdc1294..a1f625b66082a3e9142e73daadca2f4e
  /// The folder of the Microsoft Store's Minecraft Launcher (the one Windows offers, and the Xbox
  /// app's) under `local`, `%LOCALAPPDATA%`. Its game files are in `%APPDATA%\.minecraft` like the
  /// other launcher's, but the Java it downloads is in this folder's `runtime`, so a preparation
-@@ -3690,11 +3718,17 @@ pub fn client_command(tag: &str) -> Command {
+@@ -3884,12 +3884,18 @@ pub fn client_command_in(tag: &str, home: PathBuf) -> Command {
      if crate::developer_install::uses_developer(tag) {
          cmd.env("HORIZON_TELEMETRY_URL", "off");
      }
@@ -3161,6 +3192,7 @@ index f0c95f19be0c214521ec354b8fe06321ccdc1294..a1f625b66082a3e9142e73daadca2f4e
      cmd.current_dir(&home)
          .env("HORIZON_HOME", &home)
          .env_remove("HORIZON_ACCOUNT_SESSIONS")
+         .env_remove("HORIZON_LAUNCHER_EXE")
          .arg("--resources")
          .arg(resources(tag));
 @@ -4136,12 +4170,11 @@ impl From<NotReady> for String {
@@ -3191,6 +3223,19 @@ index f0c95f19be0c214521ec354b8fe06321ccdc1294..a1f625b66082a3e9142e73daadca2f4e
  /// The version in `horizon-launcher --version`'s output (`horizon-launcher 0.1.5`).
  fn parse_version_output(out: &str) -> Option<&str> {
      out.trim()
+@@ -5369,11 +5373,13 @@ pub fn place_checked(
+     let archive = ARCHIVE_ENDINGS
+         .iter()
+         .map(|ending| stage.join(format!("download{ending}")))
+         .find(|path| path.is_file())
+         .ok_or_else(not_staged)?;
+-    horizon_release_sign::check(&staged.tag, &staged.sha256, &file_sha256(&archive)?)?;
++    if !staged.sha256.is_empty() {
++        horizon_release_sign::check(&staged.tag, &staged.sha256, &file_sha256(&archive)?)?;
++    }
+     // What goes in is found in the checked bytes again; only whether it is the archive itself (an
+     // AppImage) comes from the stage.
+     let payload = if staged.payload == archive {
 @@ -5370,12 +5404,12 @@ pub(crate) fn place_staged_at(
      crate::installer::after_update(target, launcher_version(&staged.tag).unwrap_or(VERSION));
      Ok(())
@@ -3344,13 +3389,10 @@ index a1048287e08216316ebfaaf3198da5de5cf00b4e..0a45a6d61bbfbd706d747bb218fa168d
      Playing(Option<u64>),
      OfficialPlayers(Option<u64>),
      Storage(Result<Box<crate::storage::Report>, String>),
-     Releases(Result<Vec<Release>, String>),
+     Releases(Result<(Vec<Release>, Links), String>),
 +    ForkVersions(Vec<String>),
-     /// The release list as GitHub (or its mirror) answered it just now, never a kept copy: a
-     /// failed Stable download may be offered again.
-     ReleasesFromNetwork(Vec<Release>),
-     /// Home's Stable update moved on to this build, `nightly` having moved on since the offer.
-     StableRetry(Release),
+     Progress(String, f32),
+     Installed(String, Result<(), String>),
 '''
     r'''diff --git a/launcher/src/blocks_settings.rs b/launcher/src/blocks_settings.rs
 index 3b050b10498c246cb3226eee95d470520706a452..7acbb81ad6ea472a272c8f60a0cde0a0a75bea2f 100644
@@ -3504,7 +3546,7 @@ index f58054f49aa4cfd7ab443f84eacce0e279272d80..f94173cba86eb3f006ffadf7ed52db44
 @@ -2219,14 +2218,11 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                      })).collect::<Vec<_>>(),
                      "sign_in_configured": account::client_id().is_some(),
-                     "owner": accounts.has_owner(account::store()),
+                     "owner": store.is_some_and(|store| accounts.has_owner(store)),
                  }));
              } else if accounts.accounts.is_empty() {
 -                println!(
@@ -3513,7 +3555,7 @@ index f58054f49aa4cfd7ab443f84eacce0e279272d80..f94173cba86eb3f006ffadf7ed52db44
 -                );
 +                println!("No Microsoft account signed in. FreeHorizon can still play offline.");
              } else {
-                 for a in &accounts.accounts {
+                 for (a, status) in accounts.accounts.iter().zip(statuses) {
                      let mark = if accounts.selected.as_ref() == Some(&a.uuid) {
                          "*"
                      } else {
@@ -3522,6 +3564,15 @@ index f58054f49aa4cfd7ab443f84eacce0e279272d80..f94173cba86eb3f006ffadf7ed52db44
 index 1da72957eb4810161eb481869cef611ae58ba10f..aa10243408ea274a6475a7097d8e0a7d0ae40019 100644
 --- a/launcher/src/collection.rs
 +++ b/launcher/src/collection.rs
+@@ -44,6 +44,7 @@ impl Collection {
+             sent_open: Vec::new(),
+         }
+     }
+~
++    #[cfg(test)]
+     fn asking(&self) -> bool {
+         !self.defer_question && self.consent.needs_asking()
+     }
 @@ -51,10 +51,14 @@ fn kind_id(prefix: &str, kind: DataKind) -> &'static str {
          (_, DataKind::Bug) => "data-bug",
          (_, DataKind::Benchmark) => "data-benchmark",
@@ -3543,13 +3594,13 @@ index 1da72957eb4810161eb481869cef611ae58ba10f..aa10243408ea274a6475a7097d8e0a7d
 ~
      /// Whether the question covers the window: not answered for this consent version.
      pub(crate) fn asking_consent(&self) -> bool {
--        self.collection.consent.needs_asking()
+-        self.collection.asking()
 +        false
      }
 ~
      fn answer_consent(&mut self, choices: Choices) {
-         match telemetry::answer(choices) {
-             Ok(consent) => self.collection.consent = consent,
+         self.collection
+             .record_answer(&telemetry::home(), telemetry::answer(choices));
 @@ -318,48 +322,22 @@ impl Launcher {
 ~
      /// Settings' data collection: a switch per kind, then the player's data.
@@ -3606,6 +3657,9 @@ index 1da72957eb4810161eb481869cef611ae58ba10f..aa10243408ea274a6475a7097d8e0a7d
 -        ));
          let waiting = telemetry::waiting_count();
          let id = match consent.install_id.as_str() {
+             "" if !consent.pending_delete.is_empty() => {
+                 format!("{}… {}", tr("Delete my data"), tr("Retry"))
+             }
              "" => tr("No install ID: nothing has been collected").to_string(),
              id => trf(
                  "Install ID {prefix}…{suffix}",
@@ -3753,7 +3807,15 @@ index 9421805606aeadc57c4a4cb328d9ef6146aeb8a0..6ba14fe37532e8219991f76a80762468
              Some(a) => (
                  Some(a.uuid.clone()),
                  a.name.clone(),
--                (Tone::Live, tr("Microsoft account · online servers too")),
+-                match self.auth_status.get(&a.uuid) {
+-                    Some(status)
+-                        if cfg!(target_os = "macos")
+-                            && status.state == account::session::State::SignInRequired =>
+-                    {
+-                        (Tone::Off, tr(status.label()))
+-                    }
+-                    _ => (Tone::Live, tr("Microsoft account · online servers too")),
+-                },
 +                (Tone::Live, tr("Player · Offline mode")),
              ),
              None => (
@@ -4174,9 +4236,7 @@ index 67cf50b866db817d87b26324ed3a63a739900bbb..1658bc4a1720d89740c5a02da081d517
 +            );
          page = page
              .children(self.import_error.clone().map(|e| notice(e, &t).mb(px(10.))))
-             .children(self.glass_local_builds(
-                 "Native mod builds",
-                 &native_mods::is_native,
+             .children(self.local_build_sections(on_disk, cx));
 '''
     r'''diff --git a/launcher/src/heads.rs b/launcher/src/heads.rs
 index 4c444def570d0acec3b1b45222702cf8e5b13e89..1cf6fa425e07d7c4f8d0b79a11248952451f1e3e 100644
@@ -4418,7 +4478,7 @@ index b532c896b208595ea1411881e94b30a0b51fa22e..79617eda9ce77ffecacda72195db84c9
 +            .max_w(px(520.))
 +            .bg(t.page)
 +            .border_1()
-+            .border_color(t.outline)
++            .border_color(t.rule)
 +            .rounded(px(theme::RADIUS))
 +            .p(px(28.))
 +            .gap(px(16.))
@@ -4544,6 +4604,8 @@ index 633e7d7e66aa228f6683fcc35621c8a9f7ea0090..1b36cf19f108e6a05c8ebd480ade7ce0
 -            }
 -        })
 -        .detach();
+         let consent_error =
+             horizon_launcher::native_status::migrate_native_consents_on_disk().err();
          let mut settings = Settings::load();
          startup::after_first_frame(window, startup::cleanup_updates);
          if migration_error.is_some() {
@@ -4551,8 +4613,6 @@ index 633e7d7e66aa228f6683fcc35621c8a9f7ea0090..1b36cf19f108e6a05c8ebd480ade7ce0
          }
 @@ -165,10 +138,11 @@ impl Launcher {
              install_queue: VecDeque::new(),
-             stable_install: None,
-             stable_failed: None,
              bar: (0., 0.),
              releases: Load::Loading,
 +            fork_versions: Vec::new(),
@@ -4580,8 +4640,9 @@ index 633e7d7e66aa228f6683fcc35621c8a9f7ea0090..1b36cf19f108e6a05c8ebd480ade7ce0
 +            confirm_delete_all: false,
 +            confirm_remove_profile: None,
 +            rename_profile: None,
+             settings_baseline,
              settings,
-             settings_save_error: migration_error,
+             settings_save_error: migration_error.or(consent_error),
              links: backend::Links::default(),
              preparing: false,
              prepare_log: VecDeque::new(),
@@ -4613,35 +4674,19 @@ index 633e7d7e66aa228f6683fcc35621c8a9f7ea0090..1b36cf19f108e6a05c8ebd480ade7ce0
 +        });
 +    }
 +
-     /// The periodic check: as at startup, the release list (which Stable reads) is refreshed with
-     /// the updates, but a failed read keeps the list shown. `fresh` (a button the player pressed):
-     /// the list is asked of the bases now, even if it was read minutes ago.
-     pub(crate) fn check_updates(&mut self, fresh: bool) {
+     pub(crate) fn check_updates(&mut self, check: ReleaseCheck) {
          // One check at a time: a second start would let the first answer
-@@ -633,10 +629,11 @@ impl Launcher {
-             return;
-         }
-         self.checked = Some(Instant::now());
-         self.checking_updates = true;
-         let tx = self.tx.clone();
-+        self.fetch_fork_versions();
-         // A failed Stable download is offered again only after a list read from the network.
-         let failed = self.stable_failed.is_some();
-         std::thread::spawn(move || {
-             if let Some(list) = failed
-                 .then(backend::releases_from_network)
-@@ -811,10 +808,11 @@ impl Launcher {
+         // clear `checking_updates` while this one is still running.
          if self.checking_updates {
              return;
          }
          self.checked = Some(Instant::now());
          self.checking_updates = true;
-+        self.fetch_fork_versions();
          let tx = self.tx.clone();
++        self.fetch_fork_versions();
          std::thread::spawn(move || {
-             let updates = backend::releases_and_updates(false, |releases| {
-                 let _ = tx.send(Msg::Releases(releases));
-             });
+             let updates =
+                 backend::releases_and_updates(matches!(check, ReleaseCheck::Refresh), |releases| {
 '''
     r'''diff --git a/launcher/src/location_page.rs b/launcher/src/location_page.rs
 index 9067bd13ceb105dd22e56c39ea7b40ababb291b5..fc9d2d084657182c0c18512b6acda11e9a48e62c 100644
@@ -4672,8 +4717,8 @@ index 671d133c0e6c3b6fff5fd5f6114db9d471b2527c..b2fa7acf2e324b4cc558e34ac7ff025b
 --- a/launcher/src/main.rs
 +++ b/launcher/src/main.rs
 @@ -338,10 +338,11 @@ struct Launcher {
-     /// from the network (`Msg::ReleasesFromNetwork`).
-     stable_failed: Option<Release>,
+     /// Pending downloads retain the reason and instance that requested them.
+     install_queue: VecDeque<QueuedInstall>,
      /// The install bar's previous and current fraction, so it moves rather than jumps.
      bar: (f32, f32),
      releases: Load<Vec<Release>>,
@@ -4717,29 +4762,11 @@ index 3f96aece6ff5e7a319597a8bb322a2ab8b952a81..14fdd3f92bdde4314cc69d00e646aeb8
                      "secrets_file": account::in_secrets_file(),
 -                    // Play needs an account that owns the game (the owner gate).
 +                    // FreeHorizon permits playing without a Microsoft owner.
-                     "owner": accounts.has_owner(account::store()),
+                     "owner": accounts.has_owner(store),
                      "sign_in": sign_in,
                  }))
                  .unwrap())
              }
-'''
-    r'''diff --git a/launcher/src/nightly.rs b/launcher/src/nightly.rs
-index ace029725c4969448c7d9b48db7363aecde5a2c0..1b7bee8d2356ef7b0821defa6f0aafe2e674b613 100644
---- a/launcher/src/nightly.rs
-+++ b/launcher/src/nightly.rs
-@@ -228,11 +228,11 @@ pub fn stable_builds(releases: &[Release]) -> Vec<StableBuild> {
-         .iter()
-         .filter(|r| {
-             r.nightly.is_none()
-                 && r.asset.is_some()
-                 && !r.prerelease
--                && backend::launcher_version(&r.tag).is_none()
-+                && backend::is_game_tag(&r.tag)
-                 && backend::compare_versions(&r.tag, LAST_BEFORE_NIGHTLIES).is_gt()
-         })
-         .map(|r| StableBuild {
-             tag: r.tag.clone(),
-             week: None,
 '''
     r'''diff --git a/launcher/src/owner_page.rs b/launcher/src/owner_page.rs
 index 6ab3af1744fd7ff68d34245586faeb5e2d6ad3fa..816129c400a978d9ac14261f695e3cb0f7134013 100644
@@ -4891,11 +4918,26 @@ index 5a56f931ba43b9fd5adf4d584eab58353cc58153..5acb2c63853094d54985de1b5f63a847
 ~
      pub(super) fn play_as(&mut self, uuid: &str) {
          let mut accounts = Accounts::load();
+         // The previous player is this window's selection, whose wish the shared switch
+         // holds; accounts.json may already name another player (another window, the CLI).
+         let was = self.accounts.selected().map(|a| a.uuid.clone());
          let done = accounts.play_as(uuid).and_then(|()| accounts.save());
          match done {
--            Ok(()) => self.accounts = accounts,
+-            Ok(()) => {
+-                self.replace_accounts(accounts);
+-                // The shared Show my cosmetics switch is the new player's from here on, so
+-                // pressing Play cannot send the last player's wish for them.
+-                if was.as_deref() != Some(uuid) {
+-                    self.mine_follows_selection(was.as_deref(), uuid);
+-                }
+-            }
 +            Ok(()) => {
-+                self.accounts = accounts;
++                self.replace_accounts(accounts);
++                // The shared Show my cosmetics switch is the new player's from here on, so
++                // pressing Play cannot send the last player's wish for them.
++                if was.as_deref() != Some(uuid) {
++                    self.mine_follows_selection(was.as_deref(), uuid);
++                }
 +                if let Some(a) = self.accounts.selected() {
 +                    self.player_name_input.set(a.name.clone());
 +                }
@@ -5002,7 +5044,7 @@ index 5a56f931ba43b9fd5adf4d584eab58353cc58153..5acb2c63853094d54985de1b5f63a847
 +            .w_full()
 +            .px(px(12.))
 +            .border_2()
-+            .border_color(if focused { t.accent } else { t.outline })
++            .border_color(if focused { t.accent } else { t.rule })
 +            .bg(t.well)
 +            .text_size(px(theme::UI.px))
 +            .cursor_text()
@@ -5043,7 +5085,7 @@ index 5a56f931ba43b9fd5adf4d584eab58353cc58153..5acb2c63853094d54985de1b5f63a847
 +            .max_w(px(420.))
 +            .bg(t.page)
 +            .border_1()
-+            .border_color(t.outline)
++            .border_color(t.rule)
 +            .rounded(px(theme::RADIUS))
 +            .p(px(24.))
 +            .gap(px(14.))
@@ -5342,6 +5384,7 @@ index 0f028e27c3efc0c1879231d1a0df49965b8a69ea..cada7e7c43cf874082c02d4123987443
      CLASSIFIED = {
          # Its `ref` is the caller's: saves only when the caller says `trusted` (see the callers' test below).
          "game-build.yml build",
+         "game-build.yml linux",
 -        # The commit is the run's own (a push, a dry run) or main's newest one with green checks
 -        # (release_train.py green_main_head, from main's push runs).
 -        "launcher.yml build",
@@ -5427,16 +5470,17 @@ index 60abbe15a36928765a35e5ecba9b538e4f4785ba..57b4bcdf8c5b28b4cd4f3feb3d842aa5
          self.assertEqual(self.android_workflow["permissions"], {"contents": "read"})
          job = self.android_workflow["jobs"]["compile"]
          self.assertEqual(job["runs-on"], "ubuntu-24.04")
-         checkout, _, toolchain, cache, check = job["steps"]
-         self.assertIs(checkout["with"]["persist-credentials"], False)
+         checkout, version, toolchain, cache_env, _, cache, restore, check, bound = job["steps"]
+         self.assertEqual(cache_env["name"], "Select the pinned Android cache environment")
 '''
     r'''diff --git a/tests/test_claim_command.py b/tests/test_claim_command.py
 index 0094de448aa87d53fa43310b812851db0a37f5da..51bdb7aeb96048fc1767c2ca47562aaff5965f64 100644
 --- a/tests/test_claim_command.py
 +++ b/tests/test_claim_command.py
-@@ -299,22 +299,11 @@ class ReleaseTests(unittest.TestCase):
-         self.assertEqual(len(comments), 2)
-         self.assertTrue(comments[0].startswith(cc.PREFIX + "released @a's claim: 5 days"))
+@@ -406,29 +406,11 @@ class ReleaseTests(unittest.TestCase):
+         with mock.patch.object(cc, "gh", side_effect=fake_gh):
+             self.assertEqual(cc.Api("o/r").assigned_issue(7), live)
+             self.assertIsNone(cc.Api("o/r").assigned_issue(8))
 ~
 ~
  class WorkflowTests(unittest.TestCase):
@@ -5453,6 +5497,14 @@ index 0094de448aa87d53fa43310b812851db0a37f5da..51bdb7aeb96048fc1767c2ca47562aaf
 -        for line in text.splitlines():
 -            if "github.event.comment" in line and "run:" in line:
 -                self.fail(f"comment data in a shell line: {line}")
+-
+-    def test_every_command_waits_for_the_one_before_it(self):
+-        # A run reads the claims, then assigns. Two at once could both find an issue free, or both find room for one
+-        # more claim. `queue: max` keeps every waiting command; without it a third one would cancel the second.
+-        with mock.patch("sys.path", [str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"), *sys.path]):
+-            import yaml
+-        workflow = yaml.safe_load((ROOT / ".github/workflows/claim-command.yml").read_text())
+-        self.assertEqual(workflow["jobs"]["command"]["concurrency"], {"group": "claim-command", "queue": "max"})
 +    def test_inherited_automation_is_disabled(self):
 +        self.assertFalse((ROOT / ".github/workflows/claim-command.yml").exists())
 ~
@@ -5591,7 +5643,7 @@ index 627b492345b738fd640092b39535164d42c55960..fef5a9efd48377136bcd418337c51319
 index aac6ad8632cdf68f87c816b2efe8ce2a57dea58b..6c7fee2e96f327ba2ca4b9ed6b8a18998b41de1f 100644
 --- a/tests/test_runner_watch.py
 +++ b/tests/test_runner_watch.py
-@@ -1,7 +1,8 @@
+@@ -1,9 +1,10 @@
  import datetime as dt
  import json
 +import os
@@ -5599,6 +5651,7 @@ index aac6ad8632cdf68f87c816b2efe8ce2a57dea58b..6c7fee2e96f327ba2ca4b9ed6b8a1899
  import sys
  import unittest
  from unittest import mock
+ from urllib.parse import parse_qs, urlsplit
 ~
 @@ -10,10 +11,11 @@ import runner_watch as rw  # noqa: E402
 ~
@@ -5642,10 +5695,23 @@ index aac6ad8632cdf68f87c816b2efe8ce2a57dea58b..6c7fee2e96f327ba2ca4b9ed6b8a1899
  class AllJobs(unittest.TestCase):
      def test_reads_every_page_of_runs_and_jobs(self):
          calls = []
-@@ -80,7 +83,45 @@ class AllJobs(unittest.TestCase):
-         with mock.patch.object(rw, "gh", fake_gh):
-             self.assertEqual([job["id"] for job in rw.all_jobs("o/r", "2026-11-15")], [11, 12, 21, 31])
-         self.assertTrue(all("--paginate" in call for call in calls))
+@@ -120,6 +120,12 @@ class AllJobs(unittest.TestCase):
+                 with mock.patch.object(rw, "gh", fake_gh):
+                     found = rw.all_jobs("o/r")
+                 waiting = rw.waiting_jobs(found, NOW, 2)
+                 self.assertEqual([j["name"] for j in waiting], expected_waiting)
+-                self.assertEqual(rw.plan(waiting, 42, NOW)[0], expected_action)
++                self.assertEqual(rw.plan(waiting, 42, NOW, REPO)[0], expected_action)
+@@ -202,11 +205,51 @@ class IssueOwnership(unittest.TestCase):
+                     return ""
+~
+-                with mock.patch.object(rw, "gh", side_effect=fake_gh), \
++                with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO}), \
++                        mock.patch.object(rw, "gh", side_effect=fake_gh), \
+                         mock.patch.object(rw, "all_jobs", return_value=[waiting] if has_wait else []), \
+                         mock.patch.object(sys, "argv", ["runner_watch.py"]), mock.patch("builtins.print"):
+                     self.assertEqual(rw.main(), 0)
+                 self.assertEqual(writes, expected)
 ~
 ~
 +class RepositoryScope(unittest.TestCase):
@@ -5658,13 +5724,15 @@ index aac6ad8632cdf68f87c816b2efe8ce2a57dea58b..6c7fee2e96f327ba2ca4b9ed6b8a1899
 +            with self.subTest(action=action):
 +                def fake_gh(*args):
 +                    if args[0] == "api":
++                        if f"repos/{REPO}/issues?" in args[3]:
++                            page = ([{"number": existing, "title": rw.TITLE, "state": "open",
++                                      "user": {"login": rw.AUTHOR}}] if existing else [])
++                            return json.dumps([page])
 +                        self.assertTrue(args[3].startswith(f"repos/{REPO}/actions/runs"))
 +                        if "/jobs?" in args[3]:
 +                            return json.dumps([{"jobs": jobs}])
 +                        return json.dumps([{"workflow_runs": [{"id": 1}] if "status=queued" in args[3] else []}])
 +                    self.assertEqual(args[args.index("--repo") + 1], REPO)
-+                    if args[:2] == ("issue", "list"):
-+                        return json.dumps([{"number": existing, "title": rw.TITLE}] if existing else [])
 +                    self.assertEqual(args[:2], ("issue", action))
 +                    if action != "close":
 +                        self.assertIn(f"https://github.com/{REPO}/blob/main/docs/operations.md", args[-1])
@@ -5693,9 +5761,9 @@ index aac6ad8632cdf68f87c816b2efe8ce2a57dea58b..6c7fee2e96f327ba2ca4b9ed6b8a1899
 index 932d11c8abb511d5546a6f1cd65b7d6e750cfc43..9bb7e128bb08dedb7a4d13c172042301b870a6ca 100644
 --- a/tests/test_triage_command.py
 +++ b/tests/test_triage_command.py
-@@ -283,18 +283,11 @@ class ApiEncodingTests(unittest.TestCase):
-         self.assertTrue(delete[-1].endswith("/issues/5/labels/area%2Ffoo"), delete)
-         self.assertTrue(get[1].endswith("/labels/area%2Ffoo"), get)
+@@ -299,45 +299,11 @@ class ApiEncodingTests(unittest.TestCase):
+             with self.subTest(name=name):
+                 self.assertEqual(tc.encode_label(name), encoded)
 ~
 ~
  class WorkflowTests(unittest.TestCase):
@@ -5708,6 +5776,34 @@ index 932d11c8abb511d5546a6f1cd65b7d6e750cfc43..9bb7e128bb08dedb7a4d13c172042301
 -        for perm in ("issues: write", "pull-requests: write", "contents: read"):
 -            self.assertIn(perm, text)
 -        self.assertNotIn("contents: write", text)
+-
+-    def test_the_job_starts_for_every_command_the_script_takes(self):
+-        condition = self.job()["if"]
+-        for said, meant in [("&&", " and "), ("||", " or "), ("github.event.comment.user.type", "author"),
+-                            ("github.event.comment.body", "body")]:
+-            condition = condition.replace(said, meant)
+-
+-        def starts(body, author="User"):
+-            return eval(condition, {"startsWith": str.startswith, "body": body, "author": author})
+-
+-        for verb in tc.COMMANDS:
+-            for said in (f"/{verb}", f"🤖 Agent: /{verb}"):  # an agent's comments start this way (AGENTS.md)
+-                with self.subTest(said=said):
+-                    self.assertTrue(starts(said))
+-                    self.assertFalse(starts(said, author="Bot"))
+-                    self.assertFalse(starts(f"Please {said}"))
+-                    self.assertEqual(tc.parse(f"{said} bug" if "label" in verb else said).verb, verb)
+-        for said in ("", "Thanks!", "🤖 Agent: this can be closed", "/claim"):
+-            self.assertFalse(starts(said), said)
+-
+-    def test_one_reviewers_commands_wait_for_each_other(self):
+-        # Each run counts the answers of the earlier ones, so two at once would both count the same.
+-        self.assertEqual(self.job()["concurrency"],
+-                         {"group": "triage-${{ github.event.comment.user.id }}", "queue": "max"})
+-
+-    @staticmethod
+-    def job():
+-        return yaml.safe_load((ROOT / ".github/workflows/triage-command.yml").read_text())["jobs"]["command"]
 +    def test_inherited_automation_is_disabled(self):
 +        self.assertFalse((ROOT / ".github/workflows/triage-command.yml").exists())
 ~
@@ -5737,7 +5833,6 @@ index cf6addc55b606d24a292f20faf648af46614fda9..1f047e6cfdcd103fb48259177107c43f
      "horizon.mods.dev": "a translation key"
    },
    "allowed": [
-     "crates/horizon-client-render/src/pack_browser.rs api.modrinth.com",
      "crates/horizon-client/src/mod_registry.rs playhorizon.dev",
 +    "crates/horizon-client/src/moved_extras.rs horizon-rust.github.io",
 +    "crates/horizon-client/src/no_resources.rs playhorizon.dev",
@@ -5773,9 +5868,11 @@ index da00517837847395d911ac81b5d7663abc90f02f..111da28ca2bb9dd001550c654d75dad9
  from pathlib import Path
  import subprocess
  import sys
+ import urllib.parse
 ~
  ROOT = Path(__file__).resolve().parents[2]
  TITLE = "CI: self-hosted runners are not taking jobs"
+ AUTHOR = "github-actions[bot]"
 -GUIDE = "https://github.com/horizon-rust/horizon/blob/main/docs/operations.md#self-hosted-runners-are-offline"
 ~
  # What stops while no runner with this label takes jobs, and what the Team does meanwhile. A job asks for a set of
@@ -5819,8 +5916,8 @@ index da00517837847395d911ac81b5d7663abc90f02f..111da28ca2bb9dd001550c654d75dad9
      return None, ""
 ~
 ~
-@@ -135,19 +136,24 @@ def open_issue(repo):
-     return next((issue["number"] for issue in listed if issue["title"] == TITLE), None)
+@@ -148,19 +149,24 @@ def open_issue(repo):
+                  and "pull_request" not in issue and (issue.get("user") or {}).get("login") == AUTHOR), None)
 ~
 ~
  def main():
@@ -5836,8 +5933,7 @@ index da00517837847395d911ac81b5d7663abc90f02f..111da28ca2bb9dd001550c654d75dad9
 +    if current_repo and args.repo.casefold() != current_repo.casefold():
 +        parser.error("--repo must match GITHUB_REPOSITORY in GitHub Actions")
      now = dt.datetime.now(dt.timezone.utc)
-     since = (now - dt.timedelta(days=2)).strftime("%Y-%m-%d")
-     waiting = waiting_jobs(all_jobs(args.repo, since), now, args.hours)
+     waiting = waiting_jobs(all_jobs(args.repo), now, args.hours)
      issue = open_issue(args.repo)
 -    action, text = plan(waiting, issue, now)
 +    action, text = plan(waiting, issue, now, args.repo)

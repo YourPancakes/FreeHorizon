@@ -21,9 +21,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[2]
 TITLE = "CI: self-hosted runners are not taking jobs"
+AUTHOR = "github-actions[bot]"
 
 # What stops while no runner with this label takes jobs, and what the Team does meanwhile. A job asks for a set of
 # labels; the first of these it asks for names it.
@@ -116,24 +118,35 @@ def gh(*arguments):
     return subprocess.run(["gh", *arguments], cwd=ROOT, check=True, capture_output=True, text=True).stdout
 
 
-def all_jobs(repo, since):
-    jobs = []
+def all_jobs(repo):
+    # A rerun keeps the workflow's original creation date, possibly weeks old.
+    # Limit the query by active status, not creation date; waiting_jobs uses
+    # each current job's own timestamp. Collect both lists before reading jobs
+    # so a run moving from queued to in_progress is queried and counted once.
+    run_ids = {}
     for status in ("queued", "in_progress"):
         pages = json.loads(gh("api", "--paginate", "--slurp",
-                              f"repos/{repo}/actions/runs?status={status}&per_page=100&created=%3E%3D{since}"))
+                              f"repos/{repo}/actions/runs?status={status}&per_page=100"))
         for page in pages:
             for run in page["workflow_runs"]:
-                job_pages = json.loads(gh("api", "--paginate", "--slurp",
-                                          f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100"))
-                for job_page in job_pages:
-                    jobs += job_page["jobs"]
+                run_ids[run["id"]] = None
+    jobs = []
+    for run_id in run_ids:
+        job_pages = json.loads(gh("api", "--paginate", "--slurp",
+                                  f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"))
+        for job_page in job_pages:
+            jobs += job_page["jobs"]
     return jobs
 
 
 def open_issue(repo):
-    listed = json.loads(gh("issue", "list", "--repo", repo, "--state", "open", "--search", f'"{TITLE}" in:title',
-                           "--json", "number,title") or "[]")
-    return next((issue["number"] for issue in listed if issue["title"] == TITLE), None)
+    # Only the workflow bot's own incident: another contributor may use the same title.
+    creator = urllib.parse.quote(AUTHOR, safe="")
+    pages = json.loads(gh("api", "--paginate", "--slurp",
+                          f"repos/{repo}/issues?state=open&creator={creator}&per_page=100"))
+    return next((issue["number"] for page in pages for issue in page
+                 if issue.get("title") == TITLE and issue.get("state") == "open"
+                 and "pull_request" not in issue and (issue.get("user") or {}).get("login") == AUTHOR), None)
 
 
 def main():
@@ -148,8 +161,7 @@ def main():
     if current_repo and args.repo.casefold() != current_repo.casefold():
         parser.error("--repo must match GITHUB_REPOSITORY in GitHub Actions")
     now = dt.datetime.now(dt.timezone.utc)
-    since = (now - dt.timedelta(days=2)).strftime("%Y-%m-%d")
-    waiting = waiting_jobs(all_jobs(args.repo, since), now, args.hours)
+    waiting = waiting_jobs(all_jobs(args.repo), now, args.hours)
     issue = open_issue(args.repo)
     action, text = plan(waiting, issue, now, args.repo)
     print(f"{len(waiting)} job(s) waiting over {args.hours:g} h for a self-hosted runner; issue: {issue}; "
